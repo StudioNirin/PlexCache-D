@@ -211,3 +211,39 @@ class TestActivityEndpoint:
         assert len(body["runs"]) == 1
         assert body["runs"][0]["run_id"] == "r1"
         assert body["runs"][0]["files_cached"] == 1
+
+
+class TestRunEndpoint:
+    """The pill's Run posts to /operations/run and puts the reply in the banner,
+    so the reply has to be the banner when the request says it is for it"""
+
+    STATUS = {
+        "state": "running", "is_running": True, "phase": "caching",
+        "current_phase_display": "Caching...", "dry_run": False, "external": False,
+        "error_count": 0, "total_files": 10, "completed_files": 1, "progress_percent": 10,
+        "has_byte_progress": False, "elapsed_display": "5s", "eta_display": "",
+        "last_completed_file": "", "active_files": [], "recent_files": [], "recent_logs": [],
+    }
+    MAINT = {"state": "idle", "is_running": False, "queue_count": 0, "queue": [],
+             "queue_paused": False, "queue_countdown": False}
+
+    def _post(self, client, headers):
+        runner = MagicMock(is_running=False)
+        runner.start_operation.return_value = True
+        runner.get_status_dict.return_value = self.STATUS
+        maint = MagicMock(is_running=False)
+        maint.get_status_dict.return_value = self.MAINT
+        with patch("web.routers.operations.get_operation_runner", return_value=runner), \
+             patch("web.routers.operations.get_maintenance_runner", return_value=maint):
+            return client.post("/operations/run", headers=headers)
+
+    def test_banner_request_gets_the_banner(self, client):
+        r = self._post(client, {"HX-Request": "true", "HX-Target": "global-operation-banner"})
+        assert r.status_code == 200
+        assert r.headers["content-type"].startswith("text/html")
+        assert 'class="di-pill ' in r.text
+        assert 'data-state="op-running-' in r.text
+
+    def test_plain_request_gets_json(self, client):
+        r = self._post(client, {})
+        assert r.json()["success"] is True

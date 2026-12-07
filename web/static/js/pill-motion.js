@@ -759,7 +759,12 @@
         if (dryRun) formData.append('dry_run', 'true');
         var outer = document.getElementById('global-operation-banner');
         if (diGetExpandState() !== 'false') diSmoothSetState('false');
-        fetch('/operations/run', { method: 'POST', body: formData })
+        /* The htmx headers ask /operations/run for the banner; without them it
+           answers with JSON, meant for API callers */
+        fetch('/operations/run', {
+            method: 'POST', body: formData,
+            headers: { 'HX-Request': 'true', 'HX-Target': 'global-operation-banner' }
+        })
             .then(function(resp) { return resp.text(); })
             .then(function(html) {
                 (function swapWhenStill() {
@@ -770,8 +775,14 @@
     }
 
     /* Put banner HTML in place outside htmx (its scripts do not run, as before),
-       morphing from the current state when the state changes */
+       morphing from the current state when the state changes. Anything that is
+       not a pill would replace the element that polls for the next state, so the
+       banner would stop updating: fetch the banner instead */
     function _diSwapBanner(outer, html) {
+        if (!/class="di-pill[\s"]/.test(html)) {
+            htmx.ajax('GET', '/api/operation-banner', { target: '#global-operation-banner', swap: 'innerHTML' });
+            return;
+        }
         var old = outer.querySelector('.di-pill');
         var m = /data-state="([^"]+)"/.exec(html);
         var snap = (old && m && m[1] !== old.getAttribute('data-state')) ? _diSnapshotPill(outer) : null;

@@ -100,7 +100,8 @@ PlexCache-D/
 ├── data/                     # Runtime tracking files (auto-created, JSON)
 ├── logs/                     # plexcache.log (rotating, 10MB, 5 backups)
 ├── plexcache_settings.json   # User configuration
-└── plexcache_cached_files.txt  # Tracked cache files (Unraid mover exclude list)
+├── plexcache_cached_files.txt  # Tracked cache files
+└── unraid_mover_exclusions.txt # Exclude list for the Mover Tuning plugin
 ```
 
 ## Web UI (V3.0+)
@@ -181,7 +182,7 @@ Open `http://[YOUR_IP]:5757` - the Setup Wizard will guide you through:
 
 **Important:** Volume paths for `/mnt/cache`, `/mnt/user0`, and `/mnt/user` must match exactly between container and host for Plex path resolution.
 
-See `docker/UNRAID_SETUP.md` for detailed Unraid setup instructions including CA Mover Tuning integration.
+**Mover:** Unraid's built-in mover ignores PlexCache-D's exclude list and moves cached files back to the array. Install the **Mover Tuning** plugin and point it at `unraid_mover_exclusions.txt`; on Unraid 7.2.1 and later, also disable the built-in mover's schedule. See `docker/UNRAID_SETUP.md` for the steps.
 
 ## Installation and Setup
 
