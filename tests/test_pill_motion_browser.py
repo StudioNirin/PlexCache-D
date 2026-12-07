@@ -172,6 +172,17 @@ def pill(browser):
             state["dismissed"] += 1
             state["ctx"] = idle_ready()
             return route.fulfill(body=json.dumps({"ok": True}), content_type="application/json")
+        if path == "/operations/run":
+            # Like the real route: the banner for an htmx request aimed at it,
+            # JSON for anything else
+            state["ctx"] = running()
+            headers = route.request.headers
+            if headers.get("hx-target") == "global-operation-banner" and not state.get("run_json"):
+                html = _env.get_template("components/global_operation_banner.html").render(**state["ctx"])
+                return route.fulfill(body=html, content_type="text/html")
+            return route.fulfill(body=json.dumps({"success": True, "message": "Operation started",
+                                                  "status": {"state": "starting"}}),
+                                 content_type="application/json")
         return route.fulfill(status=404, body="")
 
     page.route("**/*", handle)
@@ -501,6 +512,34 @@ def test_dismissing_reshapes_into_the_ready_pill(pill):
     pill.settle()
     assert pill.js("() => document.querySelector('#global-operation-banner .di-pill').id") == "idle-ready-pill"
     assert pill.leftovers() == 0
+
+
+def _run_from_pill(pill):
+    """Click Run's handler; returns whether the JSON reply was ever shown in the banner.
+    (Whether the banner then recovers on its own depends on htmx re-reading the
+    banner's own attributes, so the test watches for the text instead.)"""
+    pill.js("""() => { const o = document.getElementById('global-operation-banner'); window.__sawJson = false;
+        new MutationObserver(() => { if (o.textContent.includes('"success"')) window.__sawJson = true; })
+            .observe(o, { childList: true, subtree: true, characterData: true }); }""")
+    pill.js("() => diTriggerRun(false)")
+    pill.page.wait_for_function("""() => { const p = document.querySelector('#global-operation-banner .di-pill');
+        return p && p.getAttribute('data-state') === 'op-running-caching'; }""", timeout=5000)
+    pill.settle()
+    return pill.js("() => window.__sawJson")
+
+
+def test_run_button_reshapes_into_the_running_pill(pill):
+    """The pill's Run asks for the banner, not the JSON API callers get"""
+    pill.load(idle_ready())
+    assert _run_from_pill(pill) is False
+    assert pill.leftovers() == 0
+
+
+def test_a_reply_that_is_not_a_pill_fetches_the_banner(pill):
+    """Inserting it would replace the element that polls for the next state"""
+    pill.load(idle_ready())
+    pill.state["run_json"] = True
+    assert _run_from_pill(pill) is False
 
 
 def test_alert_expands_once_and_pulses_the_cause(pill):
