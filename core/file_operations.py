@@ -3,6 +3,7 @@ File operations for PlexCache.
 Handles file moving, filtering, subtitle operations, and path modifications.
 """
 
+import errno
 import os
 import shutil
 import logging
@@ -5349,7 +5350,20 @@ class FileMover:
             self._cleanup_failed_cache_copy(array_file, cache_file_name, original_path)
             return 4  # Stopped by user
         except Exception as e:
-            logging.error(f"Error copying to cache: {type(e).__name__}: {e}")
+            if (isinstance(e, OSError) and e.errno == errno.ENOSPC
+                    and e.filename == array_file and e.filename2 == plexcached_file):
+                # The copy is done; renaming the original failed. A longer name
+                # can need a new directory block, which a full array disk cannot
+                # provide, and the container cannot see per-disk free space to
+                # check first.
+                logging.error(
+                    f"Couldn't cache {os.path.basename(array_file)}: the array disk holding "
+                    f"{array_path} is full, so the original can't be renamed to {PLEXCACHED_EXTENSION}. "
+                    f"The original stays as it is and the cache copy is removed. "
+                    f"Free some space on that disk (Unraid: Main > Array Devices)."
+                )
+            else:
+                logging.error(f"Error copying to cache: {type(e).__name__}: {e}")
             # Attempt cleanup on failure
             self._cleanup_failed_cache_copy(array_file, cache_file_name, original_path)
             return 1
@@ -5939,10 +5953,11 @@ class FileMover:
             if os.path.isfile(partial_file):
                 os.remove(partial_file)
                 logging.info(f"Cleanup: Removed partial cache file")
-            # And the real name, for a failure after the publish rename.
+            # And the real name, for a failure after the publish rename. That copy
+            # was verified complete; it goes because the array side failed.
             if os.path.isfile(cache_file_name):
                 os.remove(cache_file_name)
-                logging.info(f"Cleanup: Removed incomplete cache file")
+                logging.info(f"Cleanup: Removed cache copy")
         except Exception as e:
             logging.error(f"Error during cleanup: {type(e).__name__}: {e}")
 
