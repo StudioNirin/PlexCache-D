@@ -68,7 +68,7 @@
   <Requires>
 Plex Media Server must be accessible from this container.
 Optional: Jellyfin 10.9 or newer, alongside Plex (it does not replace Plex). Set the Jellyfin fields under Show more settings.
-CA Mover Tuning plugin recommended (optional) for mover exclude list integration.
+Mover Tuning plugin, so the mover leaves cached files on the cache. Unraid's built-in mover ignores PlexCache-D's exclude list. See the Unraid setup guide.
   </Requires>
 
   <!-- Paths -->

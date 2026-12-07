@@ -145,31 +145,40 @@ Review your configuration and click **Complete Setup**.
 
 **Note:** Settings are stored in memory during the wizard. Nothing is saved until you complete the final step - you can safely abandon the wizard without creating a partial configuration.
 
-## Mover Integration (Optional but Recommended)
+## Mover Integration
 
-PlexCache-D writes a list of cached files to prevent the Unraid mover from moving them back to the array. To enable this:
+PlexCache-D writes a list of the files it has cached so the mover leaves them on the cache. Unraid's built-in mover does not read this list. Only the **Mover Tuning** plugin does. Without it, the next mover run moves cached files back to the array of any share whose files the mover sends to the array.
 
-### Using CA Mover Tuning Plugin
+### Using the Mover Tuning Plugin
 
-1. Install **CA Mover Tuning** from Community Apps (if not already installed)
-2. Go to **Settings** → **Mover Tuning**
-3. Set **File exclusion path** to:
+1. Install **Mover Tuning** from Community Apps (if not already installed)
+2. Go to **Settings** → **Scheduler** and open the **Mover Tuning** tab
+3. Turn on the option to ignore files listed in a text file, and set its file path to:
    ```
-   /mnt/user/appdata/plexcache/plexcache_cached_files.txt
+   /mnt/user/appdata/plexcache/unraid_mover_exclusions.txt
    ```
+   Use your own appdata path if you changed the template's Config path.
 4. Click **Apply**
 
-Now the Unraid mover will skip files that PlexCache-D has cached.
+### Unraid 7.2.1 and Later
+
+From Unraid 7.2.1 the plugin runs separately from the built-in mover, and the built-in mover still runs on its own schedule without reading the list. To keep cached files in place:
+
+1. On the **Mover Settings** tab, set **Mover schedule** to **Disabled**
+2. On the **Mover Tuning** tab, set the **Mover Tuning schedule** instead
+3. For a manual run, use **Move Now** on the Mover Tuning tab. The **Move** button on the Main page runs the built-in mover.
 
 ### How It Works
 
 ```
-PlexCache-D writes: /config/plexcache_cached_files.txt
+PlexCache-D writes: /config/unraid_mover_exclusions.txt
     ↓ (mapped to host)
-Host path: /mnt/user/appdata/plexcache/plexcache_cached_files.txt
-    ↓ (CA Mover Tuning reads)
+Host path: /mnt/user/appdata/plexcache/unraid_mover_exclusions.txt
+    ↓ (Mover Tuning reads)
 Mover skips listed files
 ```
+
+`unraid_mover_exclusions.txt` holds PlexCache-D's list (`plexcache_cached_files.txt`) below the line `### Plexcache exclusions below this line`. Lines you add above that line are kept, so you can exclude other files there too.
 
 ## Scheduling
 
@@ -286,9 +295,11 @@ docker exec plexcache-d python3 plexcache.py --show-priorities
 
 ### Mover Moving Cached Files
 
-1. Confirm CA Mover Tuning is configured with the correct path
-2. Check the exclude file exists: `/mnt/user/appdata/plexcache/plexcache_cached_files.txt`
-3. Verify the file contains your cached media paths
+1. Confirm Mover Tuning is installed and its file list path is set (see [Mover Integration](#mover-integration))
+2. On Unraid 7.2.1 or later, confirm the built-in **Mover schedule** is Disabled
+3. Check the exclude file exists: `/mnt/user/appdata/plexcache/unraid_mover_exclusions.txt`
+4. Verify the file contains your cached media paths
+5. Files the mover already moved back are left next to their `.plexcached` backups. **Maintenance** lists those backups as redundant so you can remove them, and the next run caches the files again.
 
 ### Permission Issues / "Path not writable" Error
 
@@ -349,6 +360,7 @@ After installation, your `/mnt/user/appdata/plexcache` folder will contain:
 /mnt/user/appdata/plexcache/
 ├── plexcache_settings.json              # Configuration
 ├── plexcache_cached_files.txt            # Cached files list
+├── unraid_mover_exclusions.txt           # Mover Tuning reads this
 ├── data/
 │   ├── timestamps.json                   # Cache timestamps
 │   ├── ondeck_tracker.json               # OnDeck tracking
