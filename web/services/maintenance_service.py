@@ -15,7 +15,7 @@ from typing import Callable, Dict, List, Optional, Set, Any, Tuple
 
 from web.config import DATA_DIR, CONFIG_DIR, SETTINGS_FILE
 from core.system_utils import get_array_direct_path, format_bytes, translate_container_to_host_path, translate_host_to_container_path, remove_from_exclude_file, remove_from_timestamps_file, create_dir_with_ownership, sweep_empty_folders
-from core.file_operations import PLEXCACHED_EXTENSION, PARTIAL_EXTENSION, VIDEO_EXTENSIONS, SUBTITLE_EXTENSIONS, MEDIA_EXTENSIONS
+from core.file_operations import PLEXCACHED_EXTENSION, VIDEO_EXTENSIONS, SUBTITLE_EXTENSIONS, MEDIA_EXTENSIONS, get_partial_cache_path
 from core.media_grouping import group_ordered
 
 
@@ -1618,7 +1618,7 @@ class MaintenanceService:
                          f"{os.path.basename(cache_path)}")
 
         create_dir_with_ownership(os.path.dirname(array_path), cache_path)
-        partial_path = array_path + PARTIAL_EXTENSION
+        partial_path = get_partial_cache_path(array_path)
         try:
             self._copy_with_progress(cache_path, partial_path, bytes_progress_callback)
             cache_size = os.path.getsize(cache_path)

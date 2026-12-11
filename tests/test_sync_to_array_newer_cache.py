@@ -162,7 +162,7 @@ def test_newer_array_copy_is_left_alone(tmp_path, max_workers, array_side):
     assert any("newer than the cache copy" in e for e in result.errors), result.errors
     assert array_side_file.read_bytes() == PROCESSED_ARRAY
     assert cache_file.read_bytes() == STALE_CACHE
-    assert not (array_root / "Film (2020)" / "Film.mkv.pc-part").exists()
+    assert not (array_root / "Film (2020)" / ".Film.mkv.pc-part").exists()
     if array_side == "backup":
         assert not (array_root / "Film (2020)" / "Film.mkv").exists()
 

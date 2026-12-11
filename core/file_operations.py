@@ -4,6 +4,7 @@ Handles file moving, filtering, subtitle operations, and path modifications.
 """
 
 import errno
+import hashlib
 import os
 import shutil
 import logging
@@ -40,14 +41,48 @@ PLEXCACHED_EXTENSION = ".plexcached"
 # Dot-prefixed so Plex's scanner ignores it if it surfaces through the share.
 PARTIAL_EXTENSION = ".pc-part"
 
+# Longest file name, in bytes, when the filesystem doesn't say (XFS, btrfs,
+# ext4 and ZFS all use 255).
+DEFAULT_NAME_MAX = 255
+
+
+def name_max(directory: str) -> int:
+    """Longest file name, in bytes, that `directory` accepts."""
+    try:
+        limit = os.pathconf(directory, "PC_NAME_MAX")
+    except (AttributeError, ValueError, OSError):
+        return DEFAULT_NAME_MAX
+    return limit if limit and limit > 0 else DEFAULT_NAME_MAX
+
+
+def name_bytes(name: str) -> int:
+    """Length of a file name as the filesystem counts it."""
+    return len(os.fsencode(name))
+
 
 def get_partial_cache_path(cache_file_name: str) -> str:
     """Temporary name used while writing `cache_file_name`.
 
     Same directory, so the publish rename stays on one filesystem and is atomic.
+
+    Normally `.<name>.pc-part`. That is 9 bytes longer than the real name, so a
+    name near the filesystem's limit would be refused (Errno 36, #250). Then the
+    name is cut to fit, at a character boundary, and a hash of the full name
+    keeps it unique. The result is the same every time for the same file, so a
+    failed copy's cleanup finds it, and it still starts with "." and ends with
+    .pc-part, so `cleanup_stale_partials` does too.
     """
     directory, basename = os.path.split(cache_file_name)
-    return os.path.join(directory, f".{basename}{PARTIAL_EXTENSION}")
+    partial = f".{basename}{PARTIAL_EXTENSION}"
+    limit = name_max(directory)
+    if name_bytes(partial) <= limit:
+        return os.path.join(directory, partial)
+    digest = hashlib.sha1(os.fsencode(basename)).hexdigest()[:8]
+    suffix = f"~{digest}{PARTIAL_EXTENSION}"
+    room = max(limit - 1 - name_bytes(suffix), 0)
+    # 'ignore' drops a character the cut split in half
+    trimmed = os.fsencode(basename)[:room].decode("utf-8", "ignore")
+    return os.path.join(directory, f".{trimmed}{suffix}")
 
 # Minimum free space (in bytes) required for metadata operations during rename
 MINIMUM_SPACE_FOR_RENAME = 100 * 1024 * 1024  # 100 MB
@@ -5011,6 +5046,7 @@ class FileMover:
                 partial_successes = [result for result in results if result == 2]
                 skipped_space = [result for result in results if result == 3]
                 stopped_copies = [result for result in results if result == 4]
+                skipped_long_name = [result for result in results if result == 5]
 
             self._tqdm_pbar = None
 
@@ -5028,6 +5064,8 @@ class FileMover:
                 issues.append(f"{len(partial_successes)} partial (missing .plexcached)")
             if skipped_space:
                 issues.append(f"{len(skipped_space)} skipped (insufficient disk space)")
+            if skipped_long_name:
+                issues.append(f"{len(skipped_long_name)} skipped (name too long for a {PLEXCACHED_EXTENSION} backup)")
 
             if issues:
                 logging.warning(f"Finished moving files: {', '.join(issues)}")
@@ -5148,6 +5186,22 @@ class FileMover:
 
         plexcached_file = array_file + PLEXCACHED_EXTENSION
         array_path = os.path.dirname(array_file)
+
+        # The backup is the original's name plus .plexcached (11 bytes), and
+        # restore, eviction and the audits all find it by that name, so it can't
+        # be shortened. If it won't fit, skip before copying anything: the
+        # rename comes after the full copy, and would fail on every run (#250).
+        backup_name = os.path.basename(plexcached_file)
+        if (self.create_plexcached_backups
+                and cache_file_name not in self._hardlink_inodes
+                and name_bytes(backup_name) > name_max(array_path)):
+            logging.warning(
+                f"Skipped caching {os.path.basename(array_file)}: its name is "
+                f"{name_bytes(os.path.basename(array_file))} bytes, too long to add "
+                f"{PLEXCACHED_EXTENSION} for the backup (the limit is "
+                f"{name_max(array_path)}). It stays on the array."
+            )
+            return 5
 
         try:
             old_cache_file_to_remove = None
