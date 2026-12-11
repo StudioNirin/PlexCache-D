@@ -436,7 +436,7 @@ class TestSyncToArray:
         assert result.success is True
         assert result.affected_count == 1
         assert (array_root / "Film (2020)" / "Film.mkv").read_bytes() == b"film" * 100
-        assert not (array_root / "Film (2020)" / "Film.mkv.pc-part").exists()
+        assert not (array_root / "Film (2020)" / ".Film.mkv.pc-part").exists()
         assert not (cache_root / "Film (2020)" / "Film.mkv").exists()
 
     def test_size_mismatch_does_not_delete_cache(self, tmp_path):
@@ -456,7 +456,7 @@ class TestSyncToArray:
         assert any("Size mismatch" in e for e in result.errors)
         assert (cache_root / "Film.mkv").exists()
         assert not (array_root / "Film.mkv").exists()
-        assert not (array_root / "Film.mkv.pc-part").exists()
+        assert not (array_root / ".Film.mkv.pc-part").exists()
 
     def test_failed_copy_keeps_old_array_version_and_cache(self, tmp_path):
         """A copy that fails part-way over an older array copy leaves both versions intact."""
@@ -477,7 +477,7 @@ class TestSyncToArray:
         assert (cache_root / "Film.mkv").read_bytes() == b"new version" * 100
         assert (array_root / "Film.mkv.plexcached").read_bytes() == b"old" * 100
         assert not (array_root / "Film.mkv").exists()
-        assert not (array_root / "Film.mkv.pc-part").exists()
+        assert not (array_root / ".Film.mkv.pc-part").exists()
 
 
 # ============================================================================
