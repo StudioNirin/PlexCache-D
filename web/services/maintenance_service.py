@@ -109,7 +109,15 @@ class AuditResults:
 
     # Issues
     untracked_files: List[UntrackedFile] = field(default_factory=list)
-    grouped_untracked: List[dict] = field(default_factory=list)  # Grouped by directory
+    grouped_untracked: List[dict] = field(default_factory=list)  # Groups with an untracked video
+    # Groups with no untracked video: .nfo files and artwork beside media
+    # PlexCache already manages, and the like. The page lists them after the
+    # videos and only on request, since a library's worth of them buried the
+    # new media the list is there to find (#252).
+    other_untracked_groups: List[dict] = field(default_factory=list)
+    other_untracked_count: int = 0
+    other_untracked_size_display: str = ""
+    other_untracked_types: List[str] = field(default_factory=list)  # e.g. [".nfo 30,950", ".jpg 50"]
     orphaned_plexcached: List[OrphanedBackup] = field(default_factory=list)
     extensionless_files: List[ExtensionlessFile] = field(default_factory=list)
     stale_exclude_entries: List[str] = field(default_factory=list)
@@ -597,6 +605,35 @@ class MaintenanceService:
 
         return result
 
+    @staticmethod
+    def _split_untracked_groups(groups: List[dict]) -> Tuple[List[dict], List[dict]]:
+        """Split grouped untracked files into video groups and everything else.
+
+        ``_group_untracked_by_directory`` makes a folder's video the primary
+        whenever the folder has one, so a group whose primary is not a video
+        holds no untracked video at all.
+        """
+        videos, others = [], []
+        for group in groups:
+            ext = os.path.splitext(group["primary"].filename)[1].lower()
+            (videos if ext in VIDEO_EXTENSIONS else others).append(group)
+        return videos, others
+
+    @staticmethod
+    def _summarize_untracked_groups(groups: List[dict], max_types: int = 4) -> Tuple[int, str, List[str]]:
+        """Count, total size and most common file types of a list of groups."""
+        files = [f for group in groups for f in [group["primary"], *group["children"]]]
+        types: Dict[str, int] = {}
+        for f in files:
+            ext = os.path.splitext(f.filename)[1].lower() or "no extension"
+            types[ext] = types.get(ext, 0) + 1
+        ranked = sorted(types.items(), key=lambda item: (-item[1], item[0]))
+        labels = [f"{ext} {count:,}" for ext, count in ranked[:max_types]]
+        if len(ranked) > max_types:
+            rest = len(ranked) - max_types
+            labels.append(f"{rest} more type{'s' if rest != 1 else ''}")
+        return len(files), format_bytes(sum(f.size for f in files)), labels
+
     def _check_plexcached_backup(self, cache_file: str) -> tuple:
         """Check if a .plexcached backup exists on array for a cache file"""
         array_file = self._cache_to_array_path(cache_file)
@@ -740,8 +777,15 @@ class MaintenanceService:
         # Sort untracked files by filename (default)
         results.untracked_files.sort(key=lambda f: f.filename.lower())
 
-        # Group by directory: video file as primary, sidecars as children
-        results.grouped_untracked = self._group_untracked_by_directory(results.untracked_files)
+        # Group by directory: video file as primary, sidecars as children.
+        # Groups without a video are summarised and listed separately.
+        (results.grouped_untracked,
+         results.other_untracked_groups) = self._split_untracked_groups(
+            self._group_untracked_by_directory(results.untracked_files))
+        (results.other_untracked_count,
+         results.other_untracked_size_display,
+         results.other_untracked_types) = self._summarize_untracked_groups(
+            results.other_untracked_groups)
 
         # Find stale exclude entries (in exclude but not on cache)
         results.stale_exclude_entries = sorted(list(exclude_files - cache_files))

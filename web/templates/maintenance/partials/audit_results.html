@@ -1,3 +1,4 @@
+{% from "maintenance/partials/untracked_rows.html" import untracked_rows %}
 <!-- Audit Header -->
 <div class="stats-header">
     <span class="text-muted" style="font-size: 0.85rem;">
@@ -111,7 +112,8 @@
 <div class="card mb-2">
     <div class="card-header">
         <i data-lucide="eye"></i>
-        <h2>Untracked Files ({{ results.untracked_files|length }}{% if results.grouped_untracked|length != results.untracked_files|length %} in {{ results.grouped_untracked|length }} groups{% endif %})</h2>
+        {% set untracked_group_count = results.grouped_untracked|length + results.other_untracked_groups|length %}
+        <h2>Untracked Files ({{ '{:,}'.format(results.untracked_files|length) }}{% if untracked_group_count != results.untracked_files|length %} in {{ '{:,}'.format(untracked_group_count) }} groups{% endif %})</h2>
     </div>
     <div class="card-body" style="padding: 0.75rem;">
         <p class="text-muted" style="margin: 0 0 0.75rem 0;">
@@ -153,73 +155,24 @@
                     </tr>
                 </thead>
                 <tbody>
-                    {% for group in results.grouped_untracked %}
-                    {% set file = group.primary %}
-                    {% set children = group.children %}
-                    {% set group_size = file.size + children|sum(attribute='size') if children else file.size %}
-                    <tr data-filename="{{ file.filename|lower }}" data-size="{{ group_size }}" data-file-size="{{ file.size }}" data-age="{{ file.age_days }}" data-has-backup="{{ file.has_plexcached_backup|lower }}" data-has-dup="{{ file.has_array_duplicate|lower }}"{% if children %} class="untracked-group-row" onclick="toggleUntrackedGroup(this, event)" style="cursor: pointer;"{% endif %}>
-                        <td>
-                            <input type="checkbox" class="untracked-checkbox" value="{{ file.cache_path }}" onchange="toggleUntrackedFile(this){% if children %}; toggleGroupCheckbox(this){% endif %}" data-has-backup="{{ file.has_plexcached_backup|lower }}" data-has-dup="{{ file.has_array_duplicate|lower }}">
-                        </td>
-                        <td title="{{ file.cache_path }}" style="max-width: 400px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
-                            {{ file.filename }}
-                        </td>
-                        <td class="text-muted" style="white-space: nowrap;">
-                            {% if children %}{{ group.total_size_display }}{% else %}{{ file.size_display }}{% endif %}
-                            {% if children %}
-                            <span class="badge badge-muted badge-sm associated-files-badge">+{{ children|length }}</span>
-                            {% endif %}
-                        </td>
-                        <td class="text-muted">
-                            {% if file.has_invalid_timestamp %}
-                            <span class="badge badge-warning">Bad date</span>
-                            {% elif file.age_days >= 999 %}
-                            Unknown
-                            {% else %}
-                            {{ "%.1f"|format(file.age_days) }}d
-                            {% endif %}
-                        </td>
-                        <td>
-                            {% if file.has_plexcached_backup %}
-                            <span class="badge badge-success" title="A .plexcached backup exists on the array">Has backup</span>
-                            {% elif file.has_array_duplicate %}
-                            <span class="badge badge-info" title="This file also exists on the array">Has copy</span>
-                            {% else %}
-                            <span class="badge badge-warning" title="No copy exists on the array - only on cache">Cache only</span>
-                            {% endif %}
-                        </td>
-                    </tr>
-                    {% for child in children %}
-                    <tr class="untracked-child-row" style="display: none;" data-filename="{{ child.filename|lower }}" data-size="{{ child.size }}" data-age="{{ child.age_days }}">
-                        <td>
-                            <input type="checkbox" class="untracked-checkbox untracked-child-cb" value="{{ child.cache_path }}" onchange="toggleUntrackedFile(this)" data-has-backup="{{ child.has_plexcached_backup|lower }}" data-has-dup="{{ child.has_array_duplicate|lower }}">
-                        </td>
-                        <td title="{{ child.cache_path }}" style="max-width: 400px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-left: 2rem;">
-                            <span class="text-muted" style="margin-right: 4px;">&#8627;</span>{{ child.filename }}
-                        </td>
-                        <td class="text-muted">{{ child.size_display }}</td>
-                        <td class="text-muted">
-                            {% if child.has_invalid_timestamp %}
-                            <span class="badge badge-warning">Bad date</span>
-                            {% elif child.age_days >= 999 %}
-                            Unknown
-                            {% else %}
-                            {{ "%.1f"|format(child.age_days) }}d
-                            {% endif %}
-                        </td>
-                        <td>
-                            {% if child.has_plexcached_backup %}
-                            <span class="badge badge-success" title="A .plexcached backup exists on the array">Has backup</span>
-                            {% elif child.has_array_duplicate %}
-                            <span class="badge badge-info" title="This file also exists on the array">Has copy</span>
-                            {% else %}
-                            <span class="badge badge-warning" title="No copy exists on the array - only on cache">Cache only</span>
-                            {% endif %}
-                        </td>
-                    </tr>
-                    {% endfor %}
-                    {% endfor %}
+                    {{ untracked_rows(results.grouped_untracked) }}
                 </tbody>
+                {% if results.other_untracked_count %}
+                <tfoot id="untracked-other-footer">
+                    <tr>
+                        <td></td>
+                        <td colspan="4">
+                            <div class="flex gap-1" style="align-items: center; flex-wrap: wrap;">
+                                <button type="button" class="btn btn-sm btn-secondary" onclick="loadOtherUntracked(this)">
+                                    <i data-lucide="chevron-down"></i> Show {{ '{:,}'.format(results.other_untracked_count) }} other file{{ 's' if results.other_untracked_count != 1 }}
+                                </button>
+                                <span class="text-muted">{{ results.other_untracked_size_display }}{% for label in results.other_untracked_types %} &middot; {{ label }}{% endfor %}</span>
+                            </div>
+                            <div class="form-hint" style="margin-top: 0.25rem;">In folders with no untracked video, such as .nfo files and artwork beside media PlexCache already manages.</div>
+                        </td>
+                    </tr>
+                </tfoot>
+                {% endif %}
             </table>
         </div>
     </div>
@@ -794,8 +747,12 @@ function sortTable(tableId, column) {
         }
     });
 
-    // Sort groups by primary row data
+    // Sort groups by primary row data. Groups with no untracked video
+    // (data-other) stay after the videos in either direction (#252).
     groups.sort(function(a, b) {
+        var aOther = a.primary.dataset.other === '1';
+        var bOther = b.primary.dataset.other === '1';
+        if (aOther !== bOther) return aOther ? 1 : -1;
         var aVal, bVal;
         if (column === 'filename') {
             aVal = a.primary.dataset.filename || '';
@@ -823,6 +780,30 @@ function sortTable(tableId, column) {
     // Update header icons
     updateSortIcons(tableId, column, state.direction);
     lucide.createIcons();
+}
+
+// Untracked files in folders with no untracked video are left out of the
+// page until asked for (#252); they join the table after the videos.
+function loadOtherUntracked(button) {
+    var table = document.getElementById('untracked-table');
+    if (!table || button.disabled) return;
+    button.disabled = true;
+    button.textContent = 'Loading\u2026';
+    fetch('/maintenance/audit/untracked-other', { credentials: 'same-origin' })
+        .then(function(response) {
+            if (!response.ok) throw new Error('HTTP ' + response.status);
+            return response.text();
+        })
+        .then(function(html) {
+            table.querySelector('tbody').insertAdjacentHTML('beforeend', html);
+            var footer = document.getElementById('untracked-other-footer');
+            if (footer) footer.remove();
+            lucide.createIcons();
+        })
+        .catch(function() {
+            button.disabled = false;
+            button.textContent = "Couldn't load them. Try again";
+        });
 }
 
 function updateSortIcons(tableId, column, direction) {

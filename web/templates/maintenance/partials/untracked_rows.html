@@ -1,0 +1,72 @@
+{#- Rows of the Untracked Files table, one group per folder: the primary row
+    (the folder's video when it has one) and its hidden child rows. `other`
+    marks groups with no untracked video, which sortTable keeps after the
+    videos (#252). Used by audit_results.html and untracked_other_rows.html. -#}
+{% macro untracked_rows(groups, other=False) %}
+    {% for group in groups %}
+    {% set file = group.primary %}
+    {% set children = group.children %}
+    {% set group_size = file.size + children|sum(attribute='size') if children else file.size %}
+    <tr{% if other %} data-other="1"{% endif %} data-filename="{{ file.filename|lower }}" data-size="{{ group_size }}" data-file-size="{{ file.size }}" data-age="{{ file.age_days }}" data-has-backup="{{ file.has_plexcached_backup|lower }}" data-has-dup="{{ file.has_array_duplicate|lower }}"{% if children %} class="untracked-group-row" onclick="toggleUntrackedGroup(this, event)" style="cursor: pointer;"{% endif %}>
+        <td>
+            <input type="checkbox" class="untracked-checkbox" value="{{ file.cache_path }}" onchange="toggleUntrackedFile(this){% if children %}; toggleGroupCheckbox(this){% endif %}" data-has-backup="{{ file.has_plexcached_backup|lower }}" data-has-dup="{{ file.has_array_duplicate|lower }}">
+        </td>
+        <td title="{{ file.cache_path }}" style="max-width: 400px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+            {{ file.filename }}
+        </td>
+        <td class="text-muted" style="white-space: nowrap;">
+            {% if children %}{{ group.total_size_display }}{% else %}{{ file.size_display }}{% endif %}
+            {% if children %}
+            <span class="badge badge-muted badge-sm associated-files-badge">+{{ children|length }}</span>
+            {% endif %}
+        </td>
+        <td class="text-muted">
+            {% if file.has_invalid_timestamp %}
+            <span class="badge badge-warning">Bad date</span>
+            {% elif file.age_days >= 999 %}
+            Unknown
+            {% else %}
+            {{ "%.1f"|format(file.age_days) }}d
+            {% endif %}
+        </td>
+        <td>
+            {% if file.has_plexcached_backup %}
+            <span class="badge badge-success" title="A .plexcached backup exists on the array">Has backup</span>
+            {% elif file.has_array_duplicate %}
+            <span class="badge badge-info" title="This file also exists on the array">Has copy</span>
+            {% else %}
+            <span class="badge badge-warning" title="No copy exists on the array - only on cache">Cache only</span>
+            {% endif %}
+        </td>
+    </tr>
+    {% for child in children %}
+    <tr class="untracked-child-row" style="display: none;"{% if other %} data-other="1"{% endif %} data-filename="{{ child.filename|lower }}" data-size="{{ child.size }}" data-age="{{ child.age_days }}">
+        <td>
+            <input type="checkbox" class="untracked-checkbox untracked-child-cb" value="{{ child.cache_path }}" onchange="toggleUntrackedFile(this)" data-has-backup="{{ child.has_plexcached_backup|lower }}" data-has-dup="{{ child.has_array_duplicate|lower }}">
+        </td>
+        <td title="{{ child.cache_path }}" style="max-width: 400px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-left: 2rem;">
+            <span class="text-muted" style="margin-right: 4px;">&#8627;</span>{{ child.filename }}
+        </td>
+        <td class="text-muted">{{ child.size_display }}</td>
+        <td class="text-muted">
+            {% if child.has_invalid_timestamp %}
+            <span class="badge badge-warning">Bad date</span>
+            {% elif child.age_days >= 999 %}
+            Unknown
+            {% else %}
+            {{ "%.1f"|format(child.age_days) }}d
+            {% endif %}
+        </td>
+        <td>
+            {% if child.has_plexcached_backup %}
+            <span class="badge badge-success" title="A .plexcached backup exists on the array">Has backup</span>
+            {% elif child.has_array_duplicate %}
+            <span class="badge badge-info" title="This file also exists on the array">Has copy</span>
+            {% else %}
+            <span class="badge badge-warning" title="No copy exists on the array - only on cache">Cache only</span>
+            {% endif %}
+        </td>
+    </tr>
+    {% endfor %}
+    {% endfor %}
+{% endmacro %}
