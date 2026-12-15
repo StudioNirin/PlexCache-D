@@ -165,9 +165,15 @@
         { name: '{{ f|truncate_filename(60)|e }}', full: '{{ f|e }}' },
         {% endfor %}
     ];
+    // Why files failed, so "0 deleted, 8 errors" says what went wrong (#246)
+    var errorLines = [
+        {% for err in (maint_status.errors|default([]))[:5] %}
+        '{{ err|truncate(80, True, "...")|e }}',
+        {% endfor %}
+    ];
     var detailHtml = '';
     var hintHtml = '';
-    if (affectedFiles.length > 0) {
+    if (affectedFiles.length > 0 || errorLines.length > 0) {
         hintHtml = '<div class="di-expand-hint"><span>Click for details</span><i data-lucide="chevron-down" style="width: 12px; height: 12px;"></i></div>';
         detailHtml = '<div class="di-pill__detail"><div class="di-divider"></div>';
         affectedFiles.forEach(function(f) {
@@ -175,6 +181,16 @@
         });
         if (affectedCount > affectedFiles.length) {
             detailHtml += '<div class="di-more-files">+ ' + (affectedCount - affectedFiles.length) + ' more files</div>';
+        }
+        if (errorLines.length > 0 && affectedFiles.length > 0) detailHtml += '<div class="di-divider"></div>';
+        errorLines.forEach(function(msg) {
+            detailHtml += '<div class="di-file-row">' +
+                '<span class="di-action-tag di-action-tag--error">ERROR</span>' +
+                '<span class="di-file-row__name" style="color: var(--plex-error);" title="' + msg + '">' + msg + '</span>' +
+                '</div>';
+        });
+        if (maintErrors > errorLines.length) {
+            detailHtml += '<div class="di-more-files">+ ' + (maintErrors - errorLines.length) + ' more errors</div>';
         }
         detailHtml += '</div>';
     }

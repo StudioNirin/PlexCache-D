@@ -1256,6 +1256,14 @@ class MaintenanceService:
         paths = [b.plexcached_path for b in backups]
         return self.restore_plexcached(paths, dry_run, **kwargs)
 
+    @staticmethod
+    def _delete_message(action: str, deleted: int, failed: int) -> str:
+        """Summary for a backup delete, naming the files it couldn't delete."""
+        message = f"{action} {deleted} backup file(s)"
+        if failed:
+            message += f", {failed} not deleted"
+        return message
+
     def delete_plexcached(self, paths: List[str], dry_run: bool = True,
                           stop_check: Optional[Callable[[], bool]] = None,
                           progress_callback: Optional[Callable] = None,
@@ -1272,7 +1280,9 @@ class MaintenanceService:
                 if not plexcached_path.endswith('.plexcached'):
                     return (plexcached_path, False, f"Not a .plexcached file: {os.path.basename(plexcached_path)}")
                 try:
-                    if os.path.exists(plexcached_path):
+                    # lexists: a .plexcached symlink whose target is gone still
+                    # counts. os.remove() unlinks the link, never its target.
+                    if os.path.lexists(plexcached_path):
                         os.remove(plexcached_path)
                         return (plexcached_path, True, None)
                     else:
@@ -1287,7 +1297,7 @@ class MaintenanceService:
 
             return ActionResult(
                 success=len(successful_paths) > 0,
-                message=f"Deleted {len(successful_paths)} backup file(s)",
+                message=self._delete_message("Deleted", len(successful_paths), len(errors)),
                 affected_count=len(successful_paths),
                 errors=errors,
                 affected_paths=successful_paths,
@@ -1311,7 +1321,7 @@ class MaintenanceService:
                 affected += 1
             else:
                 try:
-                    if os.path.exists(plexcached_path):
+                    if os.path.lexists(plexcached_path):  # see the parallel worker
                         os.remove(plexcached_path)
                         affected += 1
                         affected_paths.append(plexcached_path)
@@ -1323,7 +1333,7 @@ class MaintenanceService:
         action = "Would delete" if dry_run else "Deleted"
         return ActionResult(
             success=len(errors) == 0,
-            message=f"{action} {affected} backup file(s)",
+            message=self._delete_message(action, affected, len(errors)),
             affected_count=affected,
             errors=errors,
             affected_paths=affected_paths
