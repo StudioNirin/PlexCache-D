@@ -18,6 +18,7 @@ from core.system_utils import (
     translate_host_to_container_path,
     remove_from_exclude_file,
     remove_from_timestamps_file,
+    apply_file_ownership,
     create_dir_with_ownership,
 )
 
@@ -339,6 +340,81 @@ class TestCreateDirWithOwnership:
         assert mock_chown.call_args_list, "chown should be attempted"
         for call in mock_chown.call_args_list:
             assert call.args[1:] == (src_stat.st_uid, src_stat.st_gid)
+
+
+class TestApplyFileOwnership:
+    """Tests for apply_file_ownership().
+
+    Guards the fix for #254: files copied via shutil.copy2/copystat while
+    running as root must be chowned to PUID/PGID (or the source file's owner)
+    so 0660 files don't end up root:root and unreadable by Plex.
+    """
+
+    def test_chowns_file_to_puid_pgid(self, tmp_path, monkeypatch):
+        """PUID/PGID env values take precedence over source file ownership."""
+        monkeypatch.setenv("PUID", "99")
+        monkeypatch.setenv("PGID", "100")
+        src = tmp_path / "src.mkv"
+        dst = tmp_path / "dst.mkv.plexcached"
+        src.write_bytes(b"movie")
+        dst.write_bytes(b"movie")
+
+        with patch("core.system_utils.os.chown", create=True) as mock_chown:
+            apply_file_ownership(str(dst), str(src))
+
+        mock_chown.assert_called_once_with(str(dst), 99, 100)
+
+    def test_falls_back_to_source_owner_when_env_unset_or_invalid(self, tmp_path, monkeypatch):
+        """Unset or invalid PUID/PGID falls back to the source file's uid/gid."""
+        monkeypatch.setenv("PUID", "invalid")
+        monkeypatch.delenv("PGID", raising=False)
+        src = tmp_path / "src.mkv"
+        dst = tmp_path / "dst.mkv"
+        src.write_bytes(b"movie")
+        dst.write_bytes(b"movie")
+        src_stat = os.stat(str(src))
+
+        with patch("core.system_utils.os.chown", create=True) as mock_chown:
+            apply_file_ownership(str(dst), str(src))
+
+        mock_chown.assert_called_once_with(str(dst), src_stat.st_uid, src_stat.st_gid)
+
+    def test_partial_env_combines_with_source_owner(self, tmp_path, monkeypatch):
+        """If only PUID is set, PGID falls back to the source file's gid."""
+        monkeypatch.setenv("PUID", "99")
+        monkeypatch.delenv("PGID", raising=False)
+        src = tmp_path / "src.mkv"
+        dst = tmp_path / "dst.mkv"
+        src.write_bytes(b"movie")
+        dst.write_bytes(b"movie")
+        src_stat = os.stat(str(src))
+
+        with patch("core.system_utils.os.chown", create=True) as mock_chown:
+            apply_file_ownership(str(dst), str(src))
+
+        mock_chown.assert_called_once_with(str(dst), 99, src_stat.st_gid)
+
+    def test_noop_without_env_or_source(self, tmp_path, monkeypatch):
+        """Skips chown when neither PUID/PGID nor a readable source exists."""
+        monkeypatch.delenv("PUID", raising=False)
+        monkeypatch.delenv("PGID", raising=False)
+        dst = tmp_path / "dst.mkv"
+        dst.write_bytes(b"movie")
+
+        with patch("core.system_utils.os.chown", create=True) as mock_chown:
+            apply_file_ownership(str(dst))
+
+        mock_chown.assert_not_called()
+
+    def test_swallows_permission_error(self, tmp_path, monkeypatch):
+        """chown failures are best-effort and must not abort a media copy."""
+        monkeypatch.setenv("PUID", "99")
+        monkeypatch.setenv("PGID", "100")
+        dst = tmp_path / "dst.mkv"
+        dst.write_bytes(b"movie")
+
+        with patch("core.system_utils.os.chown", side_effect=PermissionError("Operation not permitted"), create=True):
+            apply_file_ownership(str(dst))
 
 
 class TestFormatCacheAgeDayTier:

@@ -14,7 +14,7 @@ from web.config import DATA_DIR, CONFIG_DIR, SETTINGS_FILE
 # Defaults come from core's dataclass rather than repeated literals: the engine
 # reads CacheConfig, so anything hardcoded here can disagree with what runs.
 from core.config import CacheConfig, PlexConfig
-from core.system_utils import get_disk_usage, detect_zfs, get_array_direct_path, parse_size_bytes, format_bytes, translate_container_to_host_path, translate_host_to_container_path, remove_from_exclude_file, remove_from_timestamps_file, create_dir_with_ownership, cleanup_empty_parent_folders, resolve_cache_boundary
+from core.system_utils import get_disk_usage, detect_zfs, get_array_direct_path, parse_size_bytes, format_bytes, translate_container_to_host_path, translate_host_to_container_path, remove_from_exclude_file, remove_from_timestamps_file, apply_file_ownership, create_dir_with_ownership, cleanup_empty_parent_folders, resolve_cache_boundary
 from core.file_operations import get_media_identity, find_matching_plexcached, save_json_atomically, SUBTITLE_EXTENSIONS, is_video_file
 
 
@@ -1873,6 +1873,7 @@ class CacheService:
                     array_direct_dir = os.path.dirname(array_direct_path)
                     create_dir_with_ownership(array_direct_dir, cache_path)
                     shutil.copy2(cache_path, array_direct_path)
+                    apply_file_ownership(array_direct_path, cache_path)
                     # Verify copy succeeded on array
                     if os.path.exists(array_direct_path):
                         cache_size = os.path.getsize(cache_path)
@@ -2236,6 +2237,7 @@ class CacheService:
                         new_array_dir = os.path.dirname(new_array_path)
                         create_dir_with_ownership(new_array_dir, new_cache_path)
                         shutil.copy2(new_cache_path, new_plexcached)
+                        apply_file_ownership(new_plexcached, new_cache_path)
                         src_size = os.path.getsize(new_cache_path)
                         dst_size = os.path.getsize(new_plexcached)
                         if src_size == dst_size:

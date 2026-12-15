@@ -27,7 +27,7 @@ except ImportError:
 from core import __version__
 from core.config import ConfigManager
 from core.logging_config import LoggingManager, reset_warning_error_flag
-from core.system_utils import SystemDetector, FileUtils, SingleInstanceLock, get_disk_usage, get_array_direct_path, detect_zfs, set_zfs_prefixes, format_bytes, create_dir_with_ownership, check_cache_share_alignment, cleanup_empty_parent_folders, resolve_cache_boundary, sweep_empty_folders
+from core.system_utils import SystemDetector, FileUtils, SingleInstanceLock, get_disk_usage, get_array_direct_path, detect_zfs, set_zfs_prefixes, format_bytes, apply_file_ownership, create_dir_with_ownership, check_cache_share_alignment, cleanup_empty_parent_folders, resolve_cache_boundary, sweep_empty_folders
 from core.plex_api import PlexManager, OnDeckItem
 from core.jellyfin_api import ActiveSessions, JellyfinManager
 from core.file_operations import MultiPathModifier, SiblingFileFinder, FileFilter, FileMover, PlexcachedRestorer, CacheTimestampTracker, WatchlistTracker, OnDeckTracker, CachePriorityManager, PlexcachedMigration, get_media_identity, find_matching_plexcached, is_directory_level_file, is_video_file, save_json_atomically
@@ -1989,6 +1989,7 @@ class PlexCacheApp:
                         new_array_dir = os.path.dirname(new_array_path)
                         create_dir_with_ownership(new_array_dir, new_cache_path)
                         shutil.copy2(new_cache_path, new_plexcached)
+                        apply_file_ownership(new_plexcached, new_cache_path)
                         # Verify size match
                         src_size = os.path.getsize(new_cache_path)
                         dst_size = os.path.getsize(new_plexcached)
@@ -3253,6 +3254,7 @@ class PlexCacheApp:
                                 array_direct_dir = os.path.dirname(array_direct_path)
                                 create_dir_with_ownership(array_direct_dir, cache_path)
                                 shutil.copy2(cache_path, array_direct_path)
+                                apply_file_ownership(array_direct_path, cache_path)
                                 logging.debug(f"Copied upgraded file to array: {array_direct_path}")
                                 # Verify copy succeeded using array-direct path
                                 if os.path.exists(array_direct_path):
@@ -3289,6 +3291,7 @@ class PlexCacheApp:
                                     array_direct_dir = os.path.dirname(array_direct_path)
                                     create_dir_with_ownership(array_direct_dir, cache_path)
                                     shutil.copy2(cache_path, array_direct_path)
+                                    apply_file_ownership(array_direct_path, cache_path)
                                     logging.info(f"[EVICTION] Created array copy before eviction: {os.path.basename(array_direct_path)}")
                                     # Verify copy succeeded using array-direct path
                                     if os.path.exists(array_direct_path):

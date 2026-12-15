@@ -18,7 +18,7 @@ from typing import List, Set, Optional, Tuple, Dict, TYPE_CHECKING, Callable
 import re
 
 from core.logging_config import get_console_lock
-from core.system_utils import resolve_user0_to_disk, get_disk_free_space_bytes, get_disk_number_from_path, get_array_direct_path, format_bytes, create_dir_with_ownership, cleanup_empty_parent_folders, resolve_cache_boundary
+from core.system_utils import resolve_user0_to_disk, get_disk_free_space_bytes, get_disk_number_from_path, get_array_direct_path, format_bytes, apply_file_ownership, create_dir_with_ownership, cleanup_empty_parent_folders, resolve_cache_boundary
 
 if TYPE_CHECKING:
     from core.config import PathMapping
@@ -2628,20 +2628,9 @@ class PlexcachedMigration:
             array_dir = os.path.dirname(plexcached_file)
             create_dir_with_ownership(array_dir, cache_file)
 
-            # Copy cache file to array as .plexcached (preserving ownership on Linux)
-            if self.is_unraid:
-                # Get source ownership before copy
-                stat_info = os.stat(cache_file)
-                src_uid = stat_info.st_uid
-                src_gid = stat_info.st_gid
-
-                shutil.copy2(cache_file, plexcached_file)
-
-                # Restore original ownership (shutil.copy2 doesn't preserve uid/gid)
-                os.chown(plexcached_file, src_uid, src_gid)
-                logging.debug(f"  Preserved ownership: uid={src_uid}, gid={src_gid}")
-            else:
-                shutil.copy2(cache_file, plexcached_file)
+            # Copy cache file to array as .plexcached (honoring PUID/PGID or source ownership)
+            shutil.copy2(cache_file, plexcached_file)
+            apply_file_ownership(plexcached_file, cache_file)
 
             # Verify copy succeeded
             if os.path.isfile(plexcached_file):

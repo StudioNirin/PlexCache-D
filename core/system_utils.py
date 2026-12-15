@@ -307,6 +307,71 @@ def get_array_direct_path(user_share_path: str) -> str:
     return user_share_path
 
 
+def _resolve_target_ownership(
+    src_file_for_permissions: Optional[str] = None,
+) -> Tuple[Optional[int], Optional[int]]:
+    """Resolve target (uid, gid): PUID/PGID env override, else source file's owner."""
+    target_uid: Optional[int] = None
+    target_gid: Optional[int] = None
+    for env_name, setter in (("PUID", "uid"), ("PGID", "gid")):
+        env_val = os.environ.get(env_name)
+        if env_val:
+            try:
+                if setter == "uid":
+                    target_uid = int(env_val)
+                else:
+                    target_gid = int(env_val)
+            except ValueError:
+                pass  # Invalid env value — fall back to source ownership below.
+
+    if (target_uid is None or target_gid is None) and src_file_for_permissions:
+        try:
+            stat_info = os.stat(src_file_for_permissions)
+            if target_uid is None:
+                target_uid = stat_info.st_uid
+            if target_gid is None:
+                target_gid = stat_info.st_gid
+        except OSError:
+            pass  # Source missing — leave any unresolved id as None (skip chown).
+
+    return target_uid, target_gid
+
+
+def apply_file_ownership(
+    path: str,
+    src_file_for_permissions: Optional[str] = None,
+) -> None:
+    """Apply PUID/PGID (or source file) ownership to a copied file.
+
+    ``shutil.copy2()`` and ``shutil.copystat()`` copy permission bits and
+    timestamps, but do not preserve UID/GID. Because the container runs as root,
+    a copied file without ``os.chown()`` ends up owned by ``root:root``; if the
+    source had mode ``0660`` (no other-read bit), Plex running as ``nobody:users``
+    cannot read it once restored to the array.
+
+    Owner resolution matches ``create_dir_with_ownership()`` and
+    ``FileUtils.copy_file_with_permissions()``: ``PUID``/``PGID`` environment
+    variables take precedence, otherwise the owner of ``src_file_for_permissions``
+    is used. POSIX-only and best-effort — failures (e.g. filesystem without
+    ownership support or non-root test runs) are logged at DEBUG and never raised.
+
+    Args:
+        path: Destination file path to chown.
+        src_file_for_permissions: Source file whose owner is used when PUID/PGID are unset.
+    """
+    if not hasattr(os, "chown"):
+        return
+
+    target_uid, target_gid = _resolve_target_ownership(src_file_for_permissions)
+    if target_uid is None or target_gid is None:
+        return
+
+    try:
+        os.chown(path, target_uid, target_gid)
+    except (PermissionError, OSError) as e:
+        logging.debug(f"Could not set file ownership for {path}: {e}")
+
+
 def create_dir_with_ownership(
     path: str,
     src_file_for_permissions: Optional[str] = None,
@@ -339,29 +404,7 @@ def create_dir_with_ownership(
         os.makedirs(path, exist_ok=True)
         return
 
-    # Resolve target ownership: PUID/PGID env override, else source file's owner.
-    target_uid: Optional[int] = None
-    target_gid: Optional[int] = None
-    for env_name, setter in (("PUID", "uid"), ("PGID", "gid")):
-        env_val = os.environ.get(env_name)
-        if env_val:
-            try:
-                if setter == "uid":
-                    target_uid = int(env_val)
-                else:
-                    target_gid = int(env_val)
-            except ValueError:
-                pass  # Invalid env value — fall back to source ownership below.
-
-    if (target_uid is None or target_gid is None) and src_file_for_permissions:
-        try:
-            stat_info = os.stat(src_file_for_permissions)
-            if target_uid is None:
-                target_uid = stat_info.st_uid
-            if target_gid is None:
-                target_gid = stat_info.st_gid
-        except OSError:
-            pass  # Source missing — leave any unresolved id as None (skip chown).
+    target_uid, target_gid = _resolve_target_ownership(src_file_for_permissions)
 
     # Track every directory level we are about to create so we can chown each one,
     # not just the leaf (os.makedirs only returns after creating the whole chain).
