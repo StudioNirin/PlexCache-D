@@ -259,6 +259,24 @@ def run_audit(request: Request, refresh: bool = Query(default=False, description
     return response
 
 
+@router.get("/audit/untracked-other", response_class=HTMLResponse)
+def untracked_other_rows(request: Request):
+    """Rows for untracked files in folders with no untracked video.
+
+    The audit page leaves these out and shows a summary row instead, so a
+    library's worth of .nfo files and artwork doesn't bury the new media
+    (#252). Served from the same cached audit the page was rendered from.
+    """
+    results, _ = _get_cached_audit_results()
+    response = templates.TemplateResponse(
+        request,
+        "maintenance/partials/untracked_other_rows.html",
+        {"groups": results.other_untracked_groups},
+    )
+    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    return response
+
+
 @router.get("/health", response_class=HTMLResponse)
 def health_summary(request: Request):
     """Get health summary for dashboard widget"""
