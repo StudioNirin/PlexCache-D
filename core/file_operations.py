@@ -5274,7 +5274,21 @@ class FileMover:
             # Step 2: Handle array file based on backup setting and hard-link status
             # Hard-linked files must be deleted (not renamed) to avoid FUSE issues
             is_hardlinked = cache_file_name in self._hardlink_inodes
-            if self.create_plexcached_backups and not is_hardlinked:
+            if os.path.islink(array_file):
+                # A symlink (e.g. left by "Use symlinks" before the cache path
+                # changed) isn't an array copy: the file it points to lives
+                # elsewhere. Renaming it would make a .plexcached that backs up
+                # nothing (#246). Remove the link; its target is never touched.
+                # With no backup, the move back copies the file to the array.
+                link_target = os.readlink(array_file)
+                os.remove(array_file)
+                logging.info(
+                    f"Removed symlink {os.path.basename(array_file)} -> {link_target} "
+                    f"instead of keeping it as a .plexcached backup"
+                )
+                if os.path.lexists(array_file):
+                    raise IOError(f"Delete verification failed: symlink still exists at {array_file}")
+            elif self.create_plexcached_backups and not is_hardlinked:
                 # Rename array file to .plexcached (preserves backup)
                 os.rename(array_file, plexcached_file)
                 logging.debug(f"Renamed array file: {array_file} -> {plexcached_file}")
