@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Any, Tuple
 
 from web.config import DATA_DIR, CONFIG_DIR, SETTINGS_FILE
-from core.system_utils import get_array_direct_path, format_bytes, translate_container_to_host_path, translate_host_to_container_path, remove_from_exclude_file, remove_from_timestamps_file, create_dir_with_ownership, sweep_empty_folders
+from core.system_utils import get_array_direct_path, format_bytes, translate_container_to_host_path, translate_host_to_container_path, remove_from_exclude_file, remove_from_timestamps_file, apply_file_ownership, create_dir_with_ownership, sweep_empty_folders
 from core.file_operations import PLEXCACHED_EXTENSION, VIDEO_EXTENSIONS, SUBTITLE_EXTENSIONS, MEDIA_EXTENSIONS, get_partial_cache_path
 from core.media_grouping import group_ordered
 
@@ -347,8 +347,9 @@ class MaintenanceService:
                 if bytes_progress_callback:
                     bytes_progress_callback(copied, file_size)
 
-        # Preserve file metadata (timestamps, permissions) like copy2
+        # Preserve file metadata (timestamps, permissions) like copy2 and apply ownership
         shutil.copystat(src, dst)
+        apply_file_ownership(dst, src)
 
     def _run_parallel(
         self,
