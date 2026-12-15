@@ -1,0 +1,4 @@
+{#- Untracked files in folders with no untracked video, loaded when the user
+    asks for them (GET /maintenance/audit/untracked-other). -#}
+{% from "maintenance/partials/untracked_rows.html" import untracked_rows %}
+{{ untracked_rows(groups, other=True) }}
