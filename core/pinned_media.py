@@ -439,6 +439,11 @@ class PinnedMediaTracker(JSONTracker):
             return self._file_signature
         return (st.st_mtime_ns, st.st_size, st.st_ino)
 
+    # Filesystems keep coarse timestamps and reuse inodes, so two same-size
+    # saves within one tick can look identical. A file this recently
+    # changed is reread rather than trusted (git's "racy clean" rule).
+    _RACY_SECONDS = 2.0
+
     def _refresh(self, force: bool = False) -> None:
         """Reread the file if it changed since we last read or wrote it.
 
@@ -446,7 +451,9 @@ class PinnedMediaTracker(JSONTracker):
         already loaded are kept rather than emptied.
         """
         signature = self._stat_signature()
-        if not force and signature == self._file_signature:
+        if (not force and signature == self._file_signature
+                and (signature is None
+                     or time.time() - signature[0] / 1e9 >= self._RACY_SECONDS)):
             return
         if signature is None:
             data: Dict[str, dict] = {}

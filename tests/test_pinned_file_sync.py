@@ -7,7 +7,9 @@ one wrote, and must never save its stale copy over them.
 import json
 import multiprocessing
 import os
+import sys
 import threading
+import time
 
 import pytest
 
@@ -81,7 +83,9 @@ class TestNoStaleOverwrite:
 
 
 class TestFileChanges:
-    def test_same_size_and_mtime_change_is_seen(self, pin_file):
+    def test_same_size_change_within_one_timestamp_tick_is_seen(self, pin_file):
+        # Coarse timestamps and inode reuse can leave a changed file with
+        # the same mtime, size and inode; a recently changed file is reread.
         web = PinnedMediaTracker(pin_file)
         web.add_pin("1", "movie", "A")
         before = os.stat(pin_file)
@@ -116,9 +120,12 @@ class TestFileChanges:
 
         assert web.list_pins() == []
 
-    def test_own_save_does_not_reread(self, pin_file, monkeypatch):
+    def test_settled_file_is_not_reread(self, pin_file, monkeypatch):
         web = PinnedMediaTracker(pin_file)
         web.add_pin("1", "movie", "A")
+        past = time.time() - 60
+        os.utime(pin_file, (past, past))
+        web.is_pinned("1")  # picks up the new mtime once
         opened = []
         real_open = open
         monkeypatch.setattr("builtins.open", lambda *a, **k: opened.append(a[0]) or real_open(*a, **k))
@@ -127,6 +134,17 @@ class TestFileChanges:
         web.list_pins()
 
         assert pin_file not in opened
+
+    def test_recently_changed_file_is_reread(self, pin_file, monkeypatch):
+        web = PinnedMediaTracker(pin_file)
+        web.add_pin("1", "movie", "A")
+        opened = []
+        real_open = open
+        monkeypatch.setattr("builtins.open", lambda *a, **k: opened.append(a[0]) or real_open(*a, **k))
+
+        web.is_pinned("1")
+
+        assert pin_file in opened
 
 
 class _FakeFcntl:
@@ -190,7 +208,25 @@ def _pin_many(pin_file, prefix, count):
         tracker.add_pin(f"{prefix}{i}", "movie", f"{prefix}{i}")
 
 
-@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs real flock and fork (Linux)")
+@pytest.fixture
+def real_flock(monkeypatch):
+    """The real fcntl module; conftest replaces it with a mock everywhere."""
+    if not hasattr(os, "fork"):
+        pytest.skip("needs real flock and fork (Linux)")
+    mocked = sys.modules.pop("fcntl", None)
+    try:
+        import fcntl as real
+    except ImportError:
+        real = None
+    finally:
+        if mocked is not None:
+            sys.modules["fcntl"] = mocked
+    if real is None:
+        pytest.skip("needs real flock (Linux)")
+    monkeypatch.setattr(pinned_media, "fcntl", real)
+
+
+@pytest.mark.usefixtures("real_flock")
 class TestConcurrentWriters:
     def test_two_trackers_in_threads_lose_nothing(self, pin_file):
         threads = [
