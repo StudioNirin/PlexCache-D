@@ -21,12 +21,19 @@ If the user later asks for per-pin version overrides, extend the pin record
 with an optional ``media_id`` field. The global rule remains the default.
 """
 
+import json
 import logging
 import os
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+try:
+    import fcntl
+except ImportError:  # Windows dev machines; the app itself runs on Linux
+    fcntl = None
 
 from core.file_operations import JSONTracker
 
@@ -396,7 +403,94 @@ class PinnedMediaTracker(JSONTracker):
     """
 
     def __init__(self, tracker_file: str):
+        self._file_signature: Optional[Tuple[int, int, int]] = None
         super().__init__(tracker_file, "pinned_media")
+
+    # ------------------------------------------------------------------
+    # Keeping in step with the file
+    #
+    # The web app keeps one tracker for its whole life, while the CLI
+    # (--pin, --unpin) and every run create their own and write the same
+    # file. So reads reread the file when it has changed, and changes
+    # reread it under a cross-process lock before saving, so one process
+    # never writes back a stale copy over another's pins.
+    # ------------------------------------------------------------------
+
+    def _load(self) -> None:
+        signature = self._stat_signature()
+        super()._load()
+        self._file_signature = signature
+
+    def _save(self) -> None:
+        super()._save()
+        self._file_signature = self._stat_signature()
+
+    def _stat_signature(self) -> Optional[Tuple[int, int, int]]:
+        """mtime, size and inode of the file, or None if it doesn't exist.
+
+        Saves replace the file, so the inode changes on every save even
+        when mtime and size come out the same.
+        """
+        try:
+            st = os.stat(self.tracker_file)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return self._file_signature
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+    def _refresh(self, force: bool = False) -> None:
+        """Reread the file if it changed since we last read or wrote it.
+
+        Caller holds ``self._lock``. If the file can't be read, the pins
+        already loaded are kept rather than emptied.
+        """
+        signature = self._stat_signature()
+        if not force and signature == self._file_signature:
+            return
+        if signature is None:
+            data: Dict[str, dict] = {}
+        else:
+            try:
+                with open(self.tracker_file, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+            except (OSError, ValueError) as e:
+                logging.warning(
+                    f"Could not reread pinned_media file, keeping the pins already loaded: "
+                    f"{type(e).__name__}: {e}"
+                )
+                return
+            if not isinstance(data, dict):
+                logging.warning("pinned_media file is not a JSON object, keeping the pins already loaded")
+                return
+        if data != self._data:
+            logging.debug(f"Reloaded {len(data)} pinned_media entries changed by another process")
+        self._data = data
+        self._file_signature = signature
+
+    @contextmanager
+    def _file_lock(self):
+        """Exclusive lock shared with other processes writing the pin file."""
+        handle = None
+        if fcntl is not None:
+            lock_path = self.tracker_file + ".lock"
+            try:
+                handle = open(lock_path, 'a')
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            except OSError as e:
+                logging.debug(f"Could not lock {lock_path}, changing pins without it: {e}")
+                if handle is not None:
+                    handle.close()
+                    handle = None
+        try:
+            yield
+        finally:
+            if handle is not None:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                handle.close()
 
     # ------------------------------------------------------------------
     # Public API — all operations are keyed by rating_key (str)
@@ -426,7 +520,8 @@ class PinnedMediaTracker(JSONTracker):
                 f"Invalid pin type {pin_type!r}; must be one of {sorted(VALID_PIN_TYPES)}"
             )
         key = str(rating_key)
-        with self._lock:
+        with self._lock, self._file_lock():
+            self._refresh(force=True)
             if key in self._data:
                 return False
             self._data[key] = {
@@ -443,7 +538,8 @@ class PinnedMediaTracker(JSONTracker):
     def remove_pin(self, rating_key: str) -> bool:
         """Remove a pin. Returns True if removed, False if it wasn't pinned."""
         key = str(rating_key)
-        with self._lock:
+        with self._lock, self._file_lock():
+            self._refresh(force=True)
             if key not in self._data:
                 return False
             entry = self._data.pop(key)
@@ -458,17 +554,20 @@ class PinnedMediaTracker(JSONTracker):
         """Return a copy of the pin entry, or None."""
         key = str(rating_key)
         with self._lock:
+            self._refresh()
             entry = self._data.get(key)
             return dict(entry) if entry else None
 
     def is_pinned(self, rating_key: str) -> bool:
         """Fast O(1) membership check."""
         with self._lock:
+            self._refresh()
             return str(rating_key) in self._data
 
     def list_pins(self) -> List[Dict[str, Any]]:
         """Return all pins as copies, sorted by added_at ascending."""
         with self._lock:
+            self._refresh()
             entries = [dict(e) for e in self._data.values()]
         entries.sort(key=lambda e: e.get("added_at", ""))
         return entries
@@ -476,6 +575,7 @@ class PinnedMediaTracker(JSONTracker):
     def pinned_rating_keys(self) -> set:
         """Return the set of all pinned rating_keys as strings."""
         with self._lock:
+            self._refresh()
             return set(self._data.keys())
 
     # ------------------------------------------------------------------
