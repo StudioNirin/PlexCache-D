@@ -199,6 +199,19 @@ class _ByteProgressAggregator:
         return callback
 
 
+def _plex_session_files(plex: Any, session: Any) -> List[str]:
+    """Files a Plex session is playing, from the session or, failing that, its item."""
+    def files(item: Any) -> List[str]:
+        return [part.file for media in (getattr(item, "media", None) or [])
+                for part in (getattr(media, "parts", None) or []) if getattr(part, "file", None)]
+
+    found = files(session)
+    if found:
+        return found
+    rating_key = getattr(session, "ratingKey", None)
+    return files(plex.fetchItem(int(rating_key))) if rating_key is not None else []
+
+
 class MaintenanceService:
     """Service for cache auditing and maintenance actions"""
 
@@ -2041,6 +2054,87 @@ class MaintenanceService:
             affected_paths=affected_paths
         )
 
+    @staticmethod
+    def _cache_pinned_message(verb: str, count: int, playing: int) -> str:
+        message = f"{verb} {count} pinned file(s)"
+        if playing:
+            message += f", {playing} skipped while playing"
+        return message
+
+    def _cache_one_pinned(self, cache_path: str, array_path: str, source: str,
+                          bytes_progress_callback: Optional[Callable] = None) -> Optional[str]:
+        """Copy one pinned file to the cache. Returns an error, or None once it's in place.
+
+        Writes to a dot-prefixed partial name and renames it into place, as a
+        normal run does: Plex reads the share through shfs, which prefers the
+        pool copy, so the real name must never be visible empty or
+        half-written (#207). A crash leaves only the partial, which the next
+        run's stale-partial sweep removes.
+        """
+        name = os.path.basename(cache_path)
+        create_dir_with_ownership(os.path.dirname(cache_path), source)
+        src_size = os.path.getsize(source)
+        partial_path = get_partial_cache_path(cache_path)
+        try:
+            self._copy_with_progress(source, partial_path, bytes_progress_callback)
+            dst_size = os.path.getsize(partial_path)
+            if dst_size != src_size:
+                os.remove(partial_path)
+                return f"{name}: Size mismatch ({src_size} vs {dst_size})"
+            os.replace(partial_path, cache_path)
+        except OSError:
+            try:
+                if os.path.exists(partial_path):
+                    os.remove(partial_path)
+            except OSError:
+                pass
+            raise
+
+        # If source was the real array file, rename to .plexcached as backup
+        if source == array_path:
+            try:
+                os.rename(array_path, array_path + ".plexcached")
+            except OSError as e:
+                logging.warning(f"Could not create .plexcached backup for {name}: {e}")
+        return None
+
+    def _playing_cache_paths(self) -> Set[str]:
+        """Cache-form paths of the files Plex or Jellyfin is playing right now.
+
+        A server that can't be asked is logged and left out, so Cache Pinned
+        Now still runs when, say, Jellyfin is down.
+        """
+        try:
+            from core.config import ConfigManager
+            config = ConfigManager(str(self.settings_file))
+            config.load_config(persist_updates=False)
+        except Exception as e:
+            logging.warning(f"Could not load settings to check what is playing: {e}")
+            return set()
+
+        plex_paths: List[str] = []
+        if config.plex.plex_url and config.plex.plex_token:
+            try:
+                from plexapi.server import PlexServer
+                plex = PlexServer(config.plex.plex_url, config.plex.plex_token, timeout=30)
+                for session in plex.sessions():
+                    plex_paths.extend(_plex_session_files(plex, session))
+            except Exception as e:
+                logging.warning(f"Could not check what Plex is playing, caching pinned files anyway: "
+                                f"{type(e).__name__}: {e}")
+        if config.jellyfin.enabled:
+            from core.jellyfin_api import JellyfinManager
+            jellyfin = JellyfinManager(url=config.jellyfin.url, api_key=config.jellyfin.api_key,
+                                       path_mappings=config.jellyfin.path_mappings)
+            # Already Plex-form paths; logs its own warning on failure
+            plex_paths.extend(jellyfin.get_active_sessions().paths)
+
+        from web.services.pinned_service import PinnedService
+        path_mappings = self._load_settings().get("path_mappings", []) or []
+        playing = {PinnedService._plex_to_cache(p, path_mappings) for p in plex_paths}
+        playing.discard(None)
+        return playing
+
     def cache_pinned(self, dry_run: bool = False,
                      stop_check: Optional[Callable[[], bool]] = None,
                      progress_callback: Optional[Callable] = None,
@@ -2076,18 +2170,28 @@ class MaintenanceService:
                 continue
             missing.append(cache_path)
 
-        if not missing:
+        # A file someone is watching stays where it is until playback stops,
+        # as in a normal run: renaming it under the player isn't worth the risk.
+        playing = self._playing_cache_paths() if missing else set()
+        skipped_playing = [p for p in missing if p in playing]
+        if skipped_playing:
+            missing = [p for p in missing if p not in playing]
+            for cache_path in skipped_playing:
+                logging.info(f"Skipping pinned {os.path.basename(cache_path)}: it is playing")
+
+        if not missing and not skipped_playing:
             return ActionResult(
                 success=True,
                 message="All pinned media already on cache",
                 affected_count=0,
             )
 
-        if dry_run:
+        if dry_run or not missing:
             return ActionResult(
                 success=True,
-                message=f"Would cache {len(missing)} pinned file(s)",
-                affected_count=len(missing),
+                message=self._cache_pinned_message(
+                    "Would cache" if dry_run else "Cached", len(missing), len(skipped_playing)),
+                affected_count=len(missing) if dry_run else 0,
             )
 
         # Pre-resolve sources (prefer real file, fall back to .plexcached) and total bytes
@@ -2131,31 +2235,10 @@ class MaintenanceService:
                         else:
                             return (cache_path, False, f"{os.path.basename(cache_path)}: Not found on array")
 
-                    cache_dir = os.path.dirname(cache_path)
-                    create_dir_with_ownership(cache_dir, source)
-
-                    src_size = os.path.getsize(source)
                     worker_cb = aggregator.make_worker_callback() if aggregator else None
-                    self._copy_with_progress(source, cache_path, worker_cb)
-
-                    if not os.path.exists(cache_path):
-                        return (cache_path, False, f"{os.path.basename(cache_path)}: Copy failed")
-                    dst_size = os.path.getsize(cache_path)
-                    if dst_size != src_size:
-                        try:
-                            os.remove(cache_path)
-                        except OSError:
-                            pass
-                        return (cache_path, False, f"{os.path.basename(cache_path)}: Size mismatch ({src_size} vs {dst_size})")
-
-                    # If source was the real array file, rename to .plexcached as backup
-                    if source == array_path:
-                        plexcached_path = array_path + ".plexcached"
-                        try:
-                            os.rename(array_path, plexcached_path)
-                        except OSError as e:
-                            logging.warning(f"Could not create .plexcached backup for {os.path.basename(cache_path)}: {e}")
-
+                    error = self._cache_one_pinned(cache_path, array_path, source, worker_cb)
+                    if error:
+                        return (cache_path, False, error)
                     return (cache_path, True, None)
                 except (IOError, OSError) as e:
                     logging.exception(f"Error caching pinned {os.path.basename(cache_path)}: {e}")
@@ -2172,7 +2255,7 @@ class MaintenanceService:
             logging.info(f"cache_pinned complete: Cached {len(successful_paths)} file(s), {len(errors)} errors")
             return ActionResult(
                 success=len(errors) == 0,
-                message=f"Cached {len(successful_paths)} pinned file(s)",
+                message=self._cache_pinned_message("Cached", len(successful_paths), len(skipped_playing)),
                 affected_count=len(successful_paths),
                 errors=errors,
                 affected_paths=successful_paths,
@@ -2205,9 +2288,6 @@ class MaintenanceService:
                     continue
 
             try:
-                cache_dir = os.path.dirname(cache_path)
-                create_dir_with_ownership(cache_dir, source)
-
                 src_size = os.path.getsize(source)
                 logging.info(f"Caching pinned {os.path.basename(cache_path)} ({src_size / (1024**3):.2f} GB)...")
 
@@ -2216,29 +2296,13 @@ class MaintenanceService:
                     total = total_bytes
                     def _per_file_cb(copied: int, fsize: int, base=base, total=total):
                         bytes_progress_callback(base + copied, total)
-                    self._copy_with_progress(source, cache_path, _per_file_cb)
+                    error = self._cache_one_pinned(cache_path, array_path, source, _per_file_cb)
                 else:
-                    self._copy_with_progress(source, cache_path, bytes_progress_callback)
+                    error = self._cache_one_pinned(cache_path, array_path, source, bytes_progress_callback)
                 bytes_copied_so_far += src_size
-
-                if not os.path.exists(cache_path):
-                    errors.append(f"{os.path.basename(cache_path)}: Copy failed")
+                if error:
+                    errors.append(error)
                     continue
-                dst_size = os.path.getsize(cache_path)
-                if dst_size != src_size:
-                    try:
-                        os.remove(cache_path)
-                    except OSError:
-                        pass
-                    errors.append(f"{os.path.basename(cache_path)}: Size mismatch ({src_size} vs {dst_size})")
-                    continue
-
-                if source == array_path:
-                    plexcached_path = array_path + ".plexcached"
-                    try:
-                        os.rename(array_path, plexcached_path)
-                    except OSError as e:
-                        logging.warning(f"Could not create .plexcached backup for {os.path.basename(cache_path)}: {e}")
 
                 affected_paths.append(cache_path)
                 logging.info(f"Cached pinned: {os.path.basename(cache_path)}")
@@ -2253,7 +2317,7 @@ class MaintenanceService:
         logging.info(f"cache_pinned complete: Cached {len(affected_paths)} file(s), {len(errors)} errors")
         return ActionResult(
             success=len(errors) == 0,
-            message=f"Cached {len(affected_paths)} pinned file(s)",
+            message=self._cache_pinned_message("Cached", len(affected_paths), len(skipped_playing)),
             affected_count=len(affected_paths),
             errors=errors,
             affected_paths=affected_paths,
