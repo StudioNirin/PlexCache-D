@@ -716,7 +716,7 @@ class TestFullAuditWithReleasedFiles:
                           return_value=([], [], set(), set())), \
              patch.object(MaintenanceService, "_cache_to_array_path", return_value=None), \
              patch.object(MaintenanceService, "_get_pinned_cache_paths", return_value=set()), \
-             patch.object(MaintenanceService, "_group_untracked_by_directory", return_value=[]):
+             patch.object(MaintenanceService, "_group_untracked_by_video", return_value=[]):
             return service.run_full_audit()
 
     def test_mover_relocated_a_released_file_is_not_stale(self):

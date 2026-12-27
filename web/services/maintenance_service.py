@@ -10,13 +10,15 @@ import time
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from datetime import datetime
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Set, Any, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Set, Any, Tuple
 
 from web.config import DATA_DIR, CONFIG_DIR, SETTINGS_FILE
 from core.system_utils import get_array_direct_path, format_bytes, translate_container_to_host_path, translate_host_to_container_path, remove_from_exclude_file, remove_from_timestamps_file, apply_file_ownership, create_dir_with_ownership, sweep_empty_folders
-from core.file_operations import PLEXCACHED_EXTENSION, VIDEO_EXTENSIONS, SUBTITLE_EXTENSIONS, MEDIA_EXTENSIONS, get_partial_cache_path
-from core.media_grouping import group_ordered
+from core.file_operations import (PLEXCACHED_EXTENSION, VIDEO_EXTENSIONS, SUBTITLE_EXTENSIONS, MEDIA_EXTENSIONS,
+                                  get_media_identity, get_partial_cache_path, is_video_file, name_matches_video_stem)
+from core.media_grouping import group_ordered, parse_show_episode
 
 
 def _strip_plexcached(path: str) -> str:
@@ -109,9 +111,9 @@ class AuditResults:
 
     # Issues
     untracked_files: List[UntrackedFile] = field(default_factory=list)
-    grouped_untracked: List[dict] = field(default_factory=list)  # Groups with an untracked video
-    # Groups with no untracked video: .nfo files and artwork beside media
-    # PlexCache already manages, and the like. The page lists them after the
+    grouped_untracked: List[dict] = field(default_factory=list)  # Untracked videos with their sidecars
+    # Files that belong to no untracked video: .nfo files and artwork beside
+    # media PlexCache already manages, and the like. The page lists them after the
     # videos and only on request, since a library's worth of them buried the
     # new media the list is there to find (#252).
     other_untracked_groups: List[dict] = field(default_factory=list)
@@ -567,65 +569,99 @@ class MaintenanceService:
                 return array_file.replace(array_dir, cache_dirs[i], 1)
         return None
 
-    def _group_untracked_by_directory(self, files: List[UntrackedFile]) -> List[dict]:
-        """Group untracked files by directory, with video as primary and sidecars as children.
+    def _group_untracked_by_video(self, files: List[UntrackedFile],
+                                  known_videos: Iterable[str] = ()) -> List[dict]:
+        """Group untracked files: each video with its own sidecars, the rest by folder.
 
-        Keys on directory rather than show — this table pairs a video with its
-        own sidecars for remediation, not episodes with each other — but the
-        bucketing itself is the app-wide rule from ``core.media_grouping``, so
-        ordering behaves the same as every other grouped list.
+        A sidecar goes with the video it is named after. One named after a
+        video that isn't untracked (``known_videos``: cache-form paths of every
+        video on the cache or the array) belongs to that one, so it is left
+        with the folder's other files. That keeps a season's .nfo files from
+        piling up under its one new episode (#252). Files named after no video,
+        such as poster.jpg, go with the untracked video when it is the only one
+        in the folder.
         """
+        def stem(path: str) -> str:
+            return os.path.splitext(os.path.basename(path))[0]
+
+        def identity(path: str) -> str:
+            # An upgraded movie's old and new file are one video here. Names
+            # that start with "[" have no identity left, so use the stem.
+            return get_media_identity(path) or stem(path)
+
+        untracked_videos: Dict[str, List[str]] = {}
+        for f in files:
+            if is_video_file(f.filename):
+                untracked_videos.setdefault(os.path.dirname(f.cache_path), []).append(f.cache_path)
+
+        # Per folder with an untracked video: stem -> untracked video, or None
+        # when the stem is a video that isn't untracked.
+        owners: Dict[str, Dict[str, Optional[str]]] = {
+            d: {stem(v): v for v in reversed(videos)} for d, videos in untracked_videos.items()}
+        identities = {d: {identity(v) for v in videos} for d, videos in untracked_videos.items()}
+        for video in known_videos:
+            directory = os.path.dirname(video)
+            if directory in owners:
+                owners[directory].setdefault(stem(video), None)
+                identities[directory].add(identity(video))
+
+        def group_key(f: UntrackedFile) -> str:
+            directory = os.path.dirname(f.cache_path)
+            if directory not in owners:
+                return directory
+            if is_video_file(f.filename):
+                return f.cache_path
+            # Longest stem first, so "Movie 1.5.nfo" isn't given to "Movie 1"
+            for end in range(len(f.filename), 0, -1):
+                candidate = f.filename[:end]
+                if candidate in owners[directory] and name_matches_video_stem(f.filename, candidate):
+                    return owners[directory][candidate] or directory
+            if len(identities[directory]) > 1:
+                return directory
+            video = untracked_videos[directory][0]
+            episode = parse_show_episode(f.filename)
+            if episode and episode != parse_show_episode(os.path.basename(video)):
+                return directory  # another episode's, whose video is gone
+            return video
+
         result = []
-        for directory, dir_files in group_ordered(
-            files, lambda f: os.path.dirname(f.cache_path)
-        ):
-            # Find the video file (if any) to use as primary
-            video = None
-            children = []
-            for f in dir_files:
-                ext = os.path.splitext(f.filename)[1].lower()
-                if ext in VIDEO_EXTENSIONS:
-                    if video is None:
-                        video = f
-                    else:
-                        children.append(f)
-                else:
-                    children.append(f)
-
-            if video and children:
-                # Video with sidecars — group them
-                total_size = video.size + sum(c.size for c in children)
-                result.append({
-                    "primary": video,
-                    "children": children,
-                    "total_size_display": format_bytes(total_size),
-                    "folder": os.path.basename(directory),
-                })
-            elif not video and len(children) > 1:
-                # Multiple sidecars without a video — group under folder name
-                primary = children[0]
-                rest = children[1:]
-                total_size = sum(c.size for c in dir_files)
-                result.append({
-                    "primary": primary,
-                    "children": rest,
-                    "total_size_display": format_bytes(total_size),
-                    "folder": os.path.basename(directory),
-                })
-            else:
-                # Single file or single video — no grouping needed
-                for f in dir_files:
-                    result.append({"primary": f, "children": [], "total_size_display": f.size_display, "folder": None})
-
+        for _, members in group_ordered(files, group_key):
+            primary = next((f for f in members if is_video_file(f.filename)), members[0])
+            children = [f for f in members if f is not primary]
+            result.append({
+                "primary": primary,
+                "children": children,
+                "total_size_display": (format_bytes(sum(f.size for f in members))
+                                       if children else primary.size_display),
+                "folder": os.path.basename(os.path.dirname(primary.cache_path)) if children else None,
+            })
         return result
+
+    def _known_videos(self, untracked: List[UntrackedFile], cache_files: Set[str],
+                      array_files: Set[str], plexcached_files: Set[str]) -> List[str]:
+        """Cache-form paths of the videos on the cache or the array, for the
+        folders that hold an untracked video. ``.plexcached`` backups count as
+        the video they back up."""
+        array_to_cache: Dict[str, str] = {}
+        for f in untracked:
+            if is_video_file(f.filename):
+                array_path = self._cache_to_array_path(f.cache_path)
+                if array_path:
+                    array_to_cache[os.path.dirname(array_path)] = os.path.dirname(f.cache_path)
+
+        videos = [p for p in cache_files if is_video_file(p)]
+        for path in chain(array_files, (p[:-len(PLEXCACHED_EXTENSION)] for p in plexcached_files)):
+            directory = array_to_cache.get(os.path.dirname(path))
+            if directory and is_video_file(path):
+                videos.append(os.path.join(directory, os.path.basename(path)))
+        return videos
 
     @staticmethod
     def _split_untracked_groups(groups: List[dict]) -> Tuple[List[dict], List[dict]]:
         """Split grouped untracked files into video groups and everything else.
 
-        ``_group_untracked_by_directory`` makes a folder's video the primary
-        whenever the folder has one, so a group whose primary is not a video
-        holds no untracked video at all.
+        ``_group_untracked_by_video`` makes the video the primary of its group,
+        so a group whose primary is not a video holds no untracked video.
         """
         videos, others = [], []
         for group in groups:
@@ -791,11 +827,13 @@ class MaintenanceService:
         # Sort untracked files by filename (default)
         results.untracked_files.sort(key=lambda f: f.filename.lower())
 
-        # Group by directory: video file as primary, sidecars as children.
-        # Groups without a video are summarised and listed separately.
+        # Each untracked video with its own sidecars; files that belong to no
+        # untracked video are summarised and listed separately.
         (results.grouped_untracked,
          results.other_untracked_groups) = self._split_untracked_groups(
-            self._group_untracked_by_directory(results.untracked_files))
+            self._group_untracked_by_video(
+                results.untracked_files,
+                self._known_videos(results.untracked_files, cache_files, array_files_set, plexcached_set)))
         (results.other_untracked_count,
          results.other_untracked_size_display,
          results.other_untracked_types) = self._summarize_untracked_groups(

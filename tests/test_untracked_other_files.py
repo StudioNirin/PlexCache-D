@@ -1,5 +1,4 @@
-"""Untracked Files lists videos first; files in folders with no untracked video
-wait behind a summary row (#252).
+"""Untracked Files lists videos first; files that belong to none wait behind a summary row (#252).
 
 A library with an .nfo beside every episode PlexCache already manages put tens
 of thousands of sidecar rows in the table, which buried the new media the list
@@ -47,7 +46,7 @@ def _results(files):
     results = AuditResults(cache_file_count=len(files), exclude_entry_count=0, timestamp_entry_count=0)
     results.untracked_files = files
     results.grouped_untracked, results.other_untracked_groups = svc._split_untracked_groups(
-        svc._group_untracked_by_directory(files))
+        svc._group_untracked_by_video(files))
     (results.other_untracked_count,
      results.other_untracked_size_display,
      results.other_untracked_types) = svc._summarize_untracked_groups(results.other_untracked_groups)
@@ -73,7 +72,7 @@ class TestSplit:
         assert [g["primary"].filename for g in results.grouped_untracked] == ["Dune (2021).mkv"]
         assert [c.filename for c in results.grouped_untracked[0]["children"]] == ["Dune (2021).nfo"]
 
-    def test_folders_without_one_are_set_aside(self):
+    def test_files_without_a_video_are_set_aside(self):
         results = _results(LIBRARY)
         other_files = {f.filename for g in results.other_untracked_groups
                        for f in [g["primary"], *g["children"]]}
@@ -105,7 +104,7 @@ class TestSummary:
     def test_counts_use_thousands_separators(self):
         files = [_f(f"/mnt/cache/TV/S/Season 01/E{i:04d}.nfo") for i in range(1200)]
         assert _service()._summarize_untracked_groups(
-            _service()._split_untracked_groups(_service()._group_untracked_by_directory(files))[1]
+            _service()._split_untracked_groups(_service()._group_untracked_by_video(files))[1]
         )[2] == [".nfo 1,200"]
 
     def test_long_tail_of_types_is_folded(self):

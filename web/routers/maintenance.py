@@ -261,7 +261,7 @@ def run_audit(request: Request, refresh: bool = Query(default=False, description
 
 @router.get("/audit/untracked-other", response_class=HTMLResponse)
 def untracked_other_rows(request: Request):
-    """Rows for untracked files in folders with no untracked video.
+    """Rows for untracked files that belong to no untracked video.
 
     The audit page leaves these out and shows a summary row instead, so a
     library's worth of .nfo files and artwork doesn't bury the new media

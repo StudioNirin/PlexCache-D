@@ -156,6 +156,7 @@ function toggleSelectAllUntracked(checkbox) {
     const checkboxes = document.querySelectorAll('.untracked-checkbox');
     checkboxes.forEach(cb => {
         cb.checked = checkbox.checked;
+        cb.indeterminate = false;
         if (checkbox.checked) {
             selectedUntrackedFiles.add(cb.value);
         } else {
@@ -166,6 +167,7 @@ function toggleSelectAllUntracked(checkbox) {
 }
 
 function toggleUntrackedFile(checkbox) {
+    checkbox.indeterminate = false;
     if (checkbox.checked) {
         selectedUntrackedFiles.add(checkbox.value);
     } else {
@@ -405,7 +407,7 @@ function executeAction(action, formData, isDryRun) {
         selectedUntrackedFiles.clear();
         selectedOrphanedBackups.clear();
         selectedDuplicateFiles.clear();
-        document.querySelectorAll('.untracked-checkbox, .orphaned-checkbox, .dup-file-checkbox, [onclick*="toggleSelectAll"]').forEach(cb => cb.checked = false);
+        document.querySelectorAll('.untracked-checkbox, .orphaned-checkbox, .dup-file-checkbox, [onclick*="toggleSelectAll"]').forEach(cb => { cb.checked = false; cb.indeterminate = false; });
         updateUntrackedActions();
         updateOrphanedActions();
         updateDuplicateActions();
