@@ -2449,10 +2449,45 @@ class MaintenanceService:
             os.replace(tmp, self.timestamps_file)
         return removed
 
+    @staticmethod
+    def _is_gone(path: str) -> bool:
+        """True only if the path verifiably doesn't exist.
+
+        os.path.exists() also says False on I/O or permission errors.
+        """
+        try:
+            os.stat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return True
+        except (OSError, ValueError):
+            return False
+        return False
+
+    def _entries_in_live_cache_dirs(self, entries: Set[str], cache_files: Set[str]) -> Set[str]:
+        """Return the entries whose own cache folder is in use and has files.
+
+        An entry belongs to the most specific mapping containing it. Left out
+        are entries of disabled or non-cacheable mappings, of folders without
+        any scanned file (possibly an unmounted pool), and of no mapping.
+        """
+        active, _ = self._get_paths()
+        mapped = [
+            (m.get('cache_path') or '').rstrip('/\\')
+            for m in self._load_settings().get('path_mappings', [])
+        ]
+        folders = sorted({d for d in [*active, *mapped] if d}, key=len, reverse=True)
+
+        def folder_of(path: str) -> Optional[str]:
+            return next((d for d in folders if path.startswith(d + os.sep)), None)
+
+        live = {folder_of(f) for f in cache_files} & set(active)
+        return {p for p in entries if folder_of(p) in live}
+
     def auto_heal_stale_entries(self, now: Optional[float] = None) -> Dict[str, int]:
         """Remove exclude/timestamp entries whose file has been gone for a while.
 
-        Opt-in through the ``auto_heal_tracking`` setting. Called from the 5-minute background refresh. Without it, stale entries
+        Opt-in through the ``auto_heal_tracking`` setting. Called from the
+        5-minute background refresh. Without it, stale entries
         (media deleted or replaced outside PlexCache) only disappear at the
         start of the next PlexCache run, so the dashboard shows tracking
         warnings for up to a day that nobody needs to act on. Dropping an
@@ -2465,6 +2500,9 @@ class MaintenanceService:
         - a configured cache directory is missing, or the cache scan is empty
           (unmounted pool would make *everything* look stale);
         - more than AUTO_HEAL_MAX_STALE_RATIO of a file's entries are stale.
+        An entry only counts as stale if its path verifiably doesn't exist;
+        missing from the cache scan is not enough. Entries of a disabled mapping
+        or an empty cache folder are left alone (_entries_in_live_cache_dirs).
         Pinned and released paths are never touched, nor are entries upgrade
         detection may still need (CacheService.get_possible_upgrades): it reads
         the old exclude and timestamp entries to carry them to the new file.
@@ -2502,13 +2540,17 @@ class MaintenanceService:
 
             protected = self._get_pinned_cache_paths() | self.get_released_files()
             tracked = {
-                "exclude": self.get_exclude_files(),
-                "timestamps": self.get_timestamp_files(),
+                kind: self._entries_in_live_cache_dirs(entries, cache_files)
+                for kind, entries in (("exclude", self.get_exclude_files()),
+                                      ("timestamps", self.get_timestamp_files()))
+            }
+            all_stale = {
+                p for p in set().union(*tracked.values()) - cache_files - protected
+                if self._is_gone(p)
             }
 
             try:
                 from web.services.cache_service import get_cache_service
-                all_stale = set().union(*tracked.values()) - cache_files - protected
                 possible_upgrades = get_cache_service().get_possible_upgrades(all_stale)
             except Exception as e:
                 logging.warning(f"Auto-heal: could not check for pending upgrades, skipping: {e}")
@@ -2516,7 +2558,7 @@ class MaintenanceService:
 
             due: Dict[str, Set[str]] = {}
             for kind, entries in tracked.items():
-                stale = entries - cache_files - protected
+                stale = entries & all_stale
                 if (len(stale) > self.AUTO_HEAL_GUARD_MIN
                         and len(stale) > len(entries) * self.AUTO_HEAL_MAX_STALE_RATIO):
                     logging.warning(

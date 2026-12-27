@@ -192,6 +192,84 @@ class TestSafetyRails:
         assert gone[2] not in lines
 
 
+class TestOnlyFilesReallyGone:
+    """Missing from the cache scan is not the same as gone from the cache."""
+
+    def _add_mapping(self, svc, tmp_path, name, **extra):
+        root = tmp_path / "cache" / name
+        real = tmp_path / "user" / name
+        root.mkdir(parents=True)
+        real.mkdir(parents=True)
+        settings = json.loads(svc.settings_file.read_text())
+        settings["path_mappings"].append({
+            "name": name, "cache_path": str(root), "real_path": str(real),
+            "cacheable": True, "enabled": True, **extra})
+        svc.settings_file.write_text(json.dumps(settings))
+        svc._settings_mtime = None
+        return root
+
+    def _track(self, svc, *paths):
+        with open(svc.exclude_file, "a", encoding="utf-8") as f:
+            f.writelines(f"{p}\n" for p in paths)
+        data = json.loads(svc.timestamps_file.read_text())
+        data.update({str(p): {"cached_at": "2026-11-01T00:00:00"} for p in paths})
+        svc.timestamps_file.write_text(json.dumps(data))
+
+    def _assert_only_removed(self, svc, gone, kept):
+        svc.auto_heal_stale_entries(now=1000.0)
+        assert svc.auto_heal_stale_entries(now=1000.0 + GRACE) == {
+            "exclude": 1, "timestamps": 1}
+        for tracked in (_exclude_lines(svc), _timestamp_keys(svc)):
+            assert gone not in tracked
+            assert {str(p) for p in kept} <= set(tracked)
+
+    @pytest.mark.parametrize("flag", ["enabled", "cacheable"])
+    @pytest.mark.parametrize("parent", ["", "Movies/"])
+    def test_disabled_mapping_is_kept(self, tmp_path, idle_runners, flag, parent):
+        svc, root = _make_service(tmp_path)
+        gone, = _populate(svc, root, ["a.mkv", "b.mkv"], ["gone.mkv"])
+        tv = self._add_mapping(svc, tmp_path, parent + "TV", **{flag: False})
+        (tv / "here.mkv").write_text("x")
+        self._track(svc, tv / "here.mkv", tv / "missing.mkv")
+
+        self._assert_only_removed(svc, gone, [tv / "here.mkv", tv / "missing.mkv"])
+
+    @pytest.mark.parametrize("leftover_dir", [False, True])
+    def test_empty_cache_folder_is_kept(self, tmp_path, idle_runners, leftover_dir):
+        svc, root = _make_service(tmp_path)
+        gone, = _populate(svc, root, ["a.mkv", "b.mkv"], ["gone.mkv"])
+        tv = self._add_mapping(svc, tmp_path, "TV")  # second pool, unmounted
+        if leftover_dir:
+            (tv / "Show").mkdir()
+        self._track(svc, tv / "Show" / "e1.mkv", tv / "Show" / "e2.mkv")
+
+        self._assert_only_removed(
+            svc, gone, [tv / "Show" / "e1.mkv", tv / "Show" / "e2.mkv"])
+
+    def test_existing_file_the_scan_skips_is_kept(self, tmp_path, idle_runners):
+        svc, root = _make_service(tmp_path, {"excluded_folders": ["Extras"]})
+        gone, = _populate(svc, root, ["a.mkv", "b.mkv"], ["gone.mkv"])
+        (root / "Extras").mkdir()
+        (root / "Extras" / "here.mkv").write_text("x")
+        self._track(svc, root / "Extras" / "here.mkv")
+
+        self._assert_only_removed(svc, gone, [root / "Extras" / "here.mkv"])
+
+    def test_unreadable_path_is_kept(self, tmp_path, idle_runners):
+        svc, root = _make_service(tmp_path)
+        gone, bad = _populate(svc, root, ["a.mkv", "b.mkv"], ["gone.mkv", "bad.mkv"])
+        import os
+        real_stat = os.stat
+
+        def stat(path, *args, **kwargs):
+            if str(path) == bad:
+                raise OSError(5, "Input/output error")
+            return real_stat(path, *args, **kwargs)
+
+        with patch("web.services.maintenance_service.os.stat", side_effect=stat):
+            self._assert_only_removed(svc, gone, [bad])
+
+
 class TestPendingUpgrades:
     """Upgrade detection reads the old entries, so they must outlive the grace
     period while the OnDeck tracker still has the old file's rating_key."""
