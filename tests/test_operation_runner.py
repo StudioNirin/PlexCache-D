@@ -489,6 +489,16 @@ class TestCheckExternalProcess:
         # Lock file should be preserved while the CLI is running
         assert runner._lock_file.exists()
 
+    @pytest.mark.parametrize("state", [
+        OperationState.IDLE, OperationState.COMPLETED, OperationState.FAILED])
+    def test_is_running_sees_a_cli_run_in_every_resting_state(self, runner, state):
+        """A finished web run that hasn't been dismissed must not hide a CLI run."""
+        runner._state = state
+        assert runner.is_running is False
+        self._write_lock(runner, 999999)
+        with patch.object(OperationRunner, '_is_plexcache_cli_process', return_value=True):
+            assert runner.is_running is True
+
     def test_non_integer_pid_does_not_crash(self, runner):
         self._write_lock(runner, "garbage")
         assert runner._check_external_process() is None
