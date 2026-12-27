@@ -88,6 +88,7 @@ def _build_app(tmp_path, is_unraid=True, dry_run=False, tracker=None,
     config_manager.cache.watched_move = True
 
     app = object.__new__(PlexCacheApp)
+    app.files_to_skip = []
     app.config_manager = config_manager
     app.dry_run = dry_run
     app.media_to_array = []
@@ -499,6 +500,7 @@ class TestReleasedFilesStayManaged:
         config_manager.get_cached_files_file.return_value = exclude_path
 
         app = object.__new__(PlexCacheApp)
+        app.files_to_skip = []
         app.config_manager = config_manager
         app.timestamp_tracker = tracker
         app.file_filter = None
