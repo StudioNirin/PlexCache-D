@@ -29,6 +29,7 @@ def _app(eviction_mode="smart", cache_limit_bytes=0):
     from core.app import PlexCacheApp
 
     app = object.__new__(PlexCacheApp)
+    app.files_to_skip = []
     app.config_manager = MagicMock()
     app.config_manager.cache.cache_eviction_mode = eviction_mode
     app.config_manager.cache.cache_eviction_threshold_percent = 90
@@ -92,6 +93,7 @@ def _symlink_app(is_unraid, use_symlinks, with_mapping=True):
     from core.app import PlexCacheApp
 
     app = object.__new__(PlexCacheApp)
+    app.files_to_skip = []
     app.system_detector = MagicMock()
     app.system_detector.is_unraid = is_unraid
     app.config_manager = MagicMock()

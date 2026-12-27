@@ -89,6 +89,8 @@ class PlexCacheApp:
         self.restored_bytes = 0
         self.moved_to_array_count = 0
         self.moved_to_array_bytes = 0
+        # Array moves that finished, for the results line
+        self.completed_array_moves = 0
         self.cached_bytes = 0
         # Files handed back to the Unraid mover instead of being relocated
         self.released_count = 0
@@ -475,7 +477,9 @@ class PlexCacheApp:
         # Get accurate counts from file_filter and file_mover
         already_cached = getattr(self.file_filter, 'last_already_cached_count', 0) if self.file_filter else 0
         actually_moved = getattr(self.file_mover, 'last_cache_moves_count', 0) if self.file_mover else 0
-        moved_to_array = len(self.media_to_array)
+        # Only count array moves that finished; a dry run reports what was planned
+        moved_to_array = (len(self.media_to_array) if self.dry_run
+                          else getattr(self, 'completed_array_moves', 0))
 
         logging.info(f"[RESULTS] Already cached: {already_cached} files")
         move_verb = "Would move" if self.dry_run else "Moved"
@@ -2084,6 +2088,18 @@ class PlexCacheApp:
             return None
         return cache_path or None
 
+    def _active_session_cache_paths(self) -> Set[str]:
+        """Cache paths of the videos being played, with their sidecars."""
+        playing = set()
+        for real_path in self.files_to_skip:
+            cache_path = self._cache_path_for(real_path)
+            if not cache_path:
+                continue
+            playing.add(cache_path)
+            if self.timestamp_tracker:
+                playing.update(self.timestamp_tracker.get_associated_files(cache_path))
+        return playing
+
     def _share_has_array_side(self, array_path: str) -> bool:
         """Whether this share actually has an array behind it.
 
@@ -2212,7 +2228,9 @@ class PlexCacheApp:
         if not released:
             return 0
 
-        still_resident = [p for p in sorted(released) if os.path.isfile(p)]
+        # A file being played stays released and is looked at again next run
+        playing = self._active_session_cache_paths()
+        still_resident = [p for p in sorted(released) if p not in playing and os.path.isfile(p)]
         if not still_resident:
             return 0
 
@@ -2476,6 +2494,9 @@ class PlexCacheApp:
 
             if self.media_to_array:
                 self._safe_move_files(self.media_to_array, 'array')
+                # Read now: the reclaim step below starts a new array move and resets the list
+                if self.file_mover:
+                    self.completed_array_moves = len(set(self.file_mover._successful_array_moves))
 
             # Deferred exclude list cleanup: only remove entries for files that actually moved (issue #13)
             # This prevents losing tracking of files if a move fails (e.g., disk full, I/O error)
@@ -3149,6 +3170,18 @@ class PlexCacheApp:
         if not candidates:
             logging.info("[EVICTION] No low-priority items available for eviction")
             return (0, 0)
+
+        # Never evict a file that is being played, or its sidecars
+        playing = self._active_session_cache_paths()
+        if playing:
+            in_use = [c for c in candidates if c in playing]
+            for c in in_use:
+                logging.debug(f"Skipping eviction candidate (active session): {os.path.basename(c)}")
+            if in_use:
+                candidates = [c for c in candidates if c not in playing]
+            if not candidates:
+                logging.info("[EVICTION] No eviction candidates after filtering (all are being played)")
+                return (0, 0)
 
         # Filter out files that are active media (prevents evict-then-recache loop)
         # Uses all_active_media (cached + uncached) so already-cached files are also protected

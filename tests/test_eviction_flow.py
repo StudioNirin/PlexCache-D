@@ -82,6 +82,7 @@ def _build_app_for_eviction(
 
     # We avoid calling __init__ because it tries to load a real config file.
     app = object.__new__(PlexCacheApp)
+    app.files_to_skip = []
 
     app.config_manager = config_manager
     app.dry_run = dry_run

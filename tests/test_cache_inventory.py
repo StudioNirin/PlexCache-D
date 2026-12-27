@@ -56,6 +56,7 @@ def _build_app(tmp_path, exclude_lines=None, tracker=None, host_to_container=Non
     config_manager.get_cached_files_file.return_value = exclude_path
 
     app = object.__new__(PlexCacheApp)
+    app.files_to_skip = []
     app.config_manager = config_manager
 
     if tracker is not None:

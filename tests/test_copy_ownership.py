@@ -54,6 +54,7 @@ class TestCliCopyOwnership:
         create_test_file(new_cache, size_bytes=2048)
 
         app = object.__new__(PlexCacheApp)
+        app.files_to_skip = []
         app.config_manager = MagicMock()
         app.config_manager.cache.create_plexcached_backups = True
         app.config_manager.cache.backup_upgraded_files = True
@@ -98,6 +99,7 @@ class TestCliCopyOwnership:
         mapping.real_path = str(array_movies)
 
         app = object.__new__(PlexCacheApp)
+        app.files_to_skip = []
         app.dry_run = False
         app.all_active_media = []
         app.media_to_cache = []

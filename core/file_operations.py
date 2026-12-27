@@ -3860,6 +3860,19 @@ class FileFilter:
             return real_path
         return cache_path.replace(self.cache_dir, self.real_source, 1)
 
+    def _is_in_active_session(self, cache_path: str, real_path: Optional[str],
+                              files_to_skip: Set[str]) -> bool:
+        """Whether a cached file, or the video it belongs to, is being played.
+
+        files_to_skip holds the real paths of the videos being played, so the
+        cache path has to be compared by its real path (#261). Subtitles and
+        other sidecars are matched through their parent video.
+        """
+        if real_path and real_path in files_to_skip:
+            return True
+        parent = self.timestamp_tracker.find_parent_video(cache_path) if self.timestamp_tracker else None
+        return bool(parent) and self._cache_to_real_path(parent) in files_to_skip
+
     def get_files_to_move_back_to_array(self, current_ondeck_items: Set[str],
                                        current_watchlist_items: Set[str],
                                        files_to_skip: Optional[Set[str]] = None,
@@ -3878,8 +3891,8 @@ class FileFilter:
         Args:
             current_ondeck_items: Set of file paths currently on deck.
             current_watchlist_items: Set of file paths currently on watchlist.
-            files_to_skip: Optional set of file paths to skip (e.g., active sessions).
-                          These files will NOT be marked for removal from exclude list.
+            files_to_skip: Optional set of real file paths to skip (e.g., active sessions).
+                          These files and their sidecars will NOT be marked for removal from exclude list.
             current_pinned_cache_paths: Optional set of cache-form paths for files
                           protected by user-pinned media. Pinned files (videos AND
                           their sidecars) are always kept in cache even if they are
@@ -3989,7 +4002,7 @@ class FileFilter:
 
                 # Skip files with active sessions - don't remove from exclude list (fixes #50)
                 # The file may not be in ondeck/watchlist API response but is actively being played
-                if files_to_skip and check_path in files_to_skip:
+                if files_to_skip and self._is_in_active_session(check_path, real_path, files_to_skip):
                     display_name = self._extract_display_name(cache_file)
                     logging.debug(f"Active session, keeping in cache: {display_name}")
                     continue
