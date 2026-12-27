@@ -1,7 +1,7 @@
-{#- Rows of the Untracked Files table, one group per folder: the primary row
-    (the folder's video when it has one) and its hidden child rows. `other`
-    marks groups with no untracked video, which sortTable keeps after the
-    videos (#252). Used by audit_results.html and untracked_other_rows.html. -#}
+{#- Rows of the Untracked Files table, one group per untracked video: the
+    primary row (the video) and its hidden sidecar rows. Other files are
+    grouped by folder. `other` marks groups with no untracked video, which
+    sortTable keeps after the videos (#252). Used by audit_results.html and untracked_other_rows.html. -#}
 {% macro untracked_rows(groups, other=False) %}
     {% for group in groups %}
     {% set file = group.primary %}
@@ -9,7 +9,7 @@
     {% set group_size = file.size + children|sum(attribute='size') if children else file.size %}
     <tr{% if other %} data-other="1"{% endif %} data-filename="{{ file.filename|lower }}" data-size="{{ group_size }}" data-file-size="{{ file.size }}" data-age="{{ file.age_days }}" data-has-backup="{{ file.has_plexcached_backup|lower }}" data-has-dup="{{ file.has_array_duplicate|lower }}"{% if children %} class="untracked-group-row" onclick="toggleUntrackedGroup(this, event)" style="cursor: pointer;"{% endif %}>
         <td>
-            <input type="checkbox" class="untracked-checkbox" value="{{ file.cache_path }}" onchange="toggleUntrackedFile(this){% if children %}; toggleGroupCheckbox(this){% endif %}" data-has-backup="{{ file.has_plexcached_backup|lower }}" data-has-dup="{{ file.has_array_duplicate|lower }}">
+            <input type="checkbox" class="untracked-checkbox"{% if children %} title="Selects all {{ children|length + 1 }} files. Open the row to select them one at a time."{% endif %} value="{{ file.cache_path }}" onchange="toggleUntrackedFile(this){% if children %}; toggleGroupCheckbox(this){% endif %}" data-has-backup="{{ file.has_plexcached_backup|lower }}" data-has-dup="{{ file.has_array_duplicate|lower }}">
         </td>
         <td title="{{ file.cache_path }}" style="max-width: 400px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
             {{ file.filename }}

@@ -168,7 +168,7 @@
                                 </button>
                                 <span class="text-muted">{{ results.other_untracked_size_display }}{% for label in results.other_untracked_types %} &middot; {{ label }}{% endfor %}</span>
                             </div>
-                            <div class="form-hint" style="margin-top: 0.25rem;">In folders with no untracked video, such as .nfo files and artwork beside media PlexCache already manages.</div>
+                            <div class="form-hint" style="margin-top: 0.25rem;">Files that don't belong to an untracked video, such as .nfo files and artwork beside media PlexCache already manages.</div>
                         </td>
                     </tr>
                 </tfoot>
@@ -699,10 +699,31 @@ function toggleUntrackedGroup(row, event) {
         next.style.display = expanded ? '' : 'none';
         next = next.nextElementSibling;
     }
+    syncGroupCheckbox(row);
 }
 
+// A closed group shows one checkbox for all its files: a dash when only some
+// are selected, and the tooltip says it covers the whole group.
+function syncGroupCheckbox(row) {
+    var cb = row.querySelector('.untracked-checkbox');
+    var expanded = row.classList.contains('untracked-group-expanded');
+    var total = 1, checked = cb.checked ? 1 : 0;
+    var next = row.nextElementSibling;
+    while (next && next.classList.contains('untracked-child-row')) {
+        total++;
+        if (next.querySelector('.untracked-child-cb').checked) checked++;
+        next = next.nextElementSibling;
+    }
+    cb.indeterminate = !expanded && checked > 0 && checked < total;
+    cb.title = expanded ? 'Selects this file only'
+        : 'Selects all ' + total + ' files. Open the row to select them one at a time.';
+}
+
+// Closed, the video's checkbox stands for the whole group. Open, every file has
+// its own visible checkbox, so it selects only the video (#252).
 function toggleGroupCheckbox(checkbox) {
     var row = checkbox.closest('tr');
+    if (row.classList.contains('untracked-group-expanded')) return;
     var next = row.nextElementSibling;
     while (next && next.classList.contains('untracked-child-row')) {
         var cb = next.querySelector('.untracked-child-cb');
@@ -782,7 +803,7 @@ function sortTable(tableId, column) {
     lucide.createIcons();
 }
 
-// Untracked files in folders with no untracked video are left out of the
+// Untracked files that belong to no untracked video are left out of the
 // page until asked for (#252); they join the table after the videos.
 function loadOtherUntracked(button) {
     var table = document.getElementById('untracked-table');
