@@ -2326,8 +2326,8 @@ class MaintenanceService:
             )
 
         try:
-            # Keep only entries that still exist on cache
-            valid_entries = exclude_files & cache_files
+            # Drop only the stale entries; pinned ones filtered out above stay
+            valid_entries = exclude_files - stale
             with open(self.exclude_file, 'w', encoding='utf-8') as f:
                 for path in sorted(valid_entries):
                     # Translate container paths back to host paths for Unraid mover
