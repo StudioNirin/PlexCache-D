@@ -17,6 +17,7 @@ def _make_service(tmp_path, pinned_paths=None):
 
     svc = MaintenanceService.__new__(MaintenanceService)
     svc._get_pinned_cache_paths = lambda: set(pinned_paths or [])
+    svc._load_settings = dict
     svc._cache_to_array_path = lambda cache_path: cache_path.replace("/mnt/cache/", "/mnt/user/")
     return svc
 
