@@ -682,10 +682,9 @@ class OperationRunner:
         """Check if an operation is currently running (web-triggered or external CLI)"""
         if self.state == OperationState.RUNNING:
             return True
-        # Also check for external CLI process when we're idle
-        if self.state == OperationState.IDLE:
-            return self._check_external_process() is not None
-        return False
+        # A finished run stays COMPLETED or FAILED until its banner is dismissed,
+        # and a CLI run can start in the meantime, so look in every other state.
+        return self._check_external_process() is not None
 
     @property
     def stop_requested(self) -> bool:
