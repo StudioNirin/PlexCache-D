@@ -24,7 +24,7 @@ def dirs(tmp_path):
     return tmp_path, cache, array
 
 
-def _make_service(tmp_path, pinned, playing=()):
+def _make_service(tmp_path, pinned, playing=(), settings=None):
     from web.services.maintenance_service import MaintenanceService
 
     svc = MaintenanceService.__new__(MaintenanceService)
@@ -32,10 +32,17 @@ def _make_service(tmp_path, pinned, playing=()):
     svc._cache_to_array_path = lambda p: p.replace(
         str(tmp_path / "cache"), str(tmp_path / "array"))
     svc._playing_cache_paths = lambda: set(playing)
+    svc._load_settings = lambda: dict(settings or {})
     svc.excluded = []
     svc.timestamped = []
     svc._batch_add_to_exclude = lambda paths: svc.excluded.extend(paths)
-    svc._batch_add_to_timestamps = lambda paths: svc.timestamped.extend(paths)
+    svc.inodes = {}
+
+    def add_to_timestamps(paths, original_inodes=None):
+        svc.timestamped.extend(paths)
+        svc.inodes.update(original_inodes or {})
+
+    svc._batch_add_to_timestamps = add_to_timestamps
     return svc
 
 
@@ -156,6 +163,139 @@ class TestSkipPlaying:
         svc._playing_cache_paths = lambda: pytest.fail("asked Plex with nothing to copy")
 
         assert "already on cache" in svc.cache_pinned().message
+
+
+needs_symlink = pytest.mark.skipif(os.name == "nt", reason="symlinks need Unix or developer mode")
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+class TestArrayOriginal:
+    """What happens to the array file follows the settings a normal run uses."""
+
+    def test_backups_off_deletes_the_original(self, dirs, workers):
+        tmp_path, cache, array = dirs
+        cache_path, array_path = _pinned_movie(cache, array, "Movie.mkv")
+        svc = _make_service(tmp_path, [cache_path], settings={"create_plexcached_backups": False})
+
+        assert svc.cache_pinned(max_workers=workers).affected_paths == [cache_path]
+        assert os.path.getsize(cache_path) == 4096
+        assert os.listdir(array) == []
+
+    def test_backups_off_keeps_the_original_when_the_copy_fails(self, dirs, workers, monkeypatch):
+        tmp_path, cache, array = dirs
+        cache_path, array_path = _pinned_movie(cache, array, "Movie.mkv")
+        svc = _make_service(tmp_path, [cache_path], settings={"create_plexcached_backups": False})
+        monkeypatch.setattr(svc, "_copy_with_progress",
+                            lambda src, dst, cb=None: open(dst, "wb").close())
+
+        assert not svc.cache_pinned(max_workers=workers).success
+        assert os.path.getsize(array_path) == 4096
+        assert os.listdir(cache) == []
+
+    def test_hard_linked_file_is_skipped_by_default(self, dirs, workers):
+        tmp_path, cache, array = dirs
+        cache_path, array_path = _pinned_movie(cache, array, "Movie.mkv")
+        os.link(array_path, tmp_path / "seed.mkv")
+        svc = _make_service(tmp_path, [cache_path])
+
+        result = svc.cache_pinned(max_workers=workers)
+
+        assert result.success and result.affected_paths == []
+        assert result.message == "Cached 0 pinned file(s), 1 skipped (hard-linked)"
+        assert os.path.exists(array_path) and not os.path.exists(cache_path)
+
+    def test_hard_linked_file_set_to_move_keeps_the_seed(self, dirs, workers):
+        tmp_path, cache, array = dirs
+        cache_path, array_path = _pinned_movie(cache, array, "Movie.mkv")
+        seed = tmp_path / "seed.mkv"
+        os.link(array_path, seed)
+        svc = _make_service(tmp_path, [cache_path], settings={"hardlinked_files": "move"})
+
+        assert svc.cache_pinned(max_workers=workers).affected_paths == [cache_path]
+        assert os.listdir(array) == []  # no .plexcached: the seed is the array copy
+        assert seed.stat().st_size == 4096
+        assert svc.inodes == {cache_path: seed.stat().st_ino}
+
+    def test_name_too_long_for_a_backup_is_skipped(self, dirs, workers, monkeypatch):
+        tmp_path, cache, array = dirs
+        cache_path, array_path = _pinned_movie(cache, array, "A long name.mkv")
+        monkeypatch.setattr("web.services.maintenance_service.name_max", lambda d: 20)
+        svc = _make_service(tmp_path, [cache_path])
+
+        result = svc.cache_pinned(max_workers=workers)
+
+        assert result.message == (
+            "Cached 0 pinned file(s), 1 skipped (name too long for a .plexcached backup)")
+        assert os.path.exists(array_path) and not os.path.exists(cache_path)
+
+    @needs_symlink
+    @pytest.mark.parametrize("use_symlinks", [False, True])
+    def test_symlink_is_not_kept_as_a_backup(self, dirs, workers, use_symlinks):
+        tmp_path, cache, array = dirs
+        target = tmp_path / "old-cache.mkv"
+        target.write_bytes(b"m" * 4096)
+        cache_path, array_path = str(cache / "Movie.mkv"), str(array / "Movie.mkv")
+        os.symlink(target, array_path)
+        svc = _make_service(tmp_path, [cache_path], settings={"use_symlinks": use_symlinks})
+
+        assert svc.cache_pinned(max_workers=workers).affected_paths == [cache_path]
+        assert target.exists() and not os.path.islink(cache_path)
+        assert not os.path.lexists(array_path + ".plexcached")
+        assert os.path.lexists(array_path) is use_symlinks
+        if use_symlinks:
+            assert os.readlink(array_path) == cache_path
+
+    @needs_symlink
+    def test_use_symlinks_links_the_original_location(self, dirs, workers):
+        tmp_path, cache, array = dirs
+        cache_path, array_path = _pinned_movie(cache, array, "Movie.mkv")
+        svc = _make_service(tmp_path, [cache_path], settings={"use_symlinks": True})
+
+        svc.cache_pinned(max_workers=workers)
+
+        assert os.readlink(array_path) == cache_path
+        assert os.path.getsize(array_path + ".plexcached") == 4096
+
+
+class TestArrayOriginalPath:
+    """A /mnt/user/ path shows the cache copy, so it is never renamed or deleted."""
+
+    def _with_paths(self, monkeypatch, *paths):
+        monkeypatch.setattr(os.path, "exists", lambda p: p in paths)
+        monkeypatch.setattr(os.path, "isfile", lambda p: p in paths)
+
+    def _original(self, path):
+        from web.services.maintenance_service import MaintenanceService
+        return MaintenanceService._array_original(path)
+
+    def test_array_direct_path_is_used_as_is(self):
+        assert self._original("/mnt/user0/M/a.mkv") == "/mnt/user0/M/a.mkv"
+
+    def test_user_path_becomes_the_array_file(self, monkeypatch):
+        self._with_paths(monkeypatch, "/mnt/user0", "/mnt/user0/M/a.mkv")
+        assert self._original("/mnt/user/M/a.mkv") == "/mnt/user0/M/a.mkv"
+
+    def test_no_array_file_means_nothing_to_settle(self, monkeypatch):
+        self._with_paths(monkeypatch, "/mnt/user0")
+        assert self._original("/mnt/user/M/a.mkv") is None
+
+    def test_user0_not_mounted_is_refused(self, monkeypatch):
+        self._with_paths(monkeypatch)
+        with pytest.raises(IOError, match="/mnt/user0"):
+            self._original("/mnt/user/M/a.mkv")
+
+
+def test_hard_link_inode_is_stored_for_the_move_back(tmp_path):
+    from core.file_operations import CacheTimestampTracker
+    from web.services.maintenance_service import MaintenanceService
+
+    svc = MaintenanceService.__new__(MaintenanceService)
+    svc.timestamps_file = tmp_path / "timestamps.json"
+    svc._batch_add_to_timestamps(["/c/a.mkv", "/c/b.mkv"], {"/c/a.mkv": 42})
+
+    tracker = CacheTimestampTracker(str(svc.timestamps_file))
+    assert tracker.get_original_inode("/c/a.mkv") == 42
+    assert tracker.get_original_inode("/c/b.mkv") is None
 
 
 def _part(path):

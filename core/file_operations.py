@@ -5913,7 +5913,8 @@ class FileMover:
 
         return cleanup_empty_parent_folders(file_path, boundary)
 
-    def _create_symlink(self, symlink_path: str, target_path: str) -> bool:
+    @staticmethod
+    def _create_symlink(symlink_path: str, target_path: str) -> bool:
         """Create a symlink at symlink_path pointing to target_path.
 
         Used on non-Unraid systems so Plex can still find files at their original

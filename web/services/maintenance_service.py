@@ -17,7 +17,8 @@ from typing import Callable, Dict, Iterable, List, Optional, Set, Any, Tuple
 from web.config import DATA_DIR, CONFIG_DIR, SETTINGS_FILE
 from core.system_utils import get_array_direct_path, format_bytes, translate_container_to_host_path, translate_host_to_container_path, remove_from_exclude_file, remove_from_timestamps_file, apply_file_ownership, create_dir_with_ownership, sweep_empty_folders
 from core.file_operations import (PLEXCACHED_EXTENSION, VIDEO_EXTENSIONS, SUBTITLE_EXTENSIONS, MEDIA_EXTENSIONS,
-                                  get_media_identity, get_partial_cache_path, is_video_file, name_matches_video_stem)
+                                  FileMover, get_media_identity, get_partial_cache_path, is_video_file,
+                                  name_bytes, name_matches_video_stem, name_max)
 from core.media_grouping import group_ordered, parse_show_episode
 
 
@@ -2093,14 +2094,84 @@ class MaintenanceService:
         )
 
     @staticmethod
-    def _cache_pinned_message(verb: str, count: int, playing: int) -> str:
+    def _cache_pinned_message(verb: str, count: int, skipped: Dict[str, int]) -> str:
+        """``skipped`` maps the reason, as worded in the message, to a file count."""
         message = f"{verb} {count} pinned file(s)"
-        if playing:
-            message += f", {playing} skipped while playing"
+        for reason, number in skipped.items():
+            if number:
+                message += f", {number} skipped {reason}"
         return message
 
+    def _pinned_skip_reason(self, array_path: str) -> Optional[str]:
+        """Why a normal run would leave this array file where it is, or None."""
+        settings = self._load_settings()
+        name = os.path.basename(array_path)
+        try:
+            links = os.stat(array_path).st_nlink
+        except OSError as e:
+            logging.debug(f"Could not check hard link count for {array_path}: {e}")
+            links = 1
+        if links > 1:
+            if settings.get('hardlinked_files', 'skip') != 'move':
+                logging.info(f"Skipping pinned {name}: it is hard-linked ({links} links), "
+                             f"and hard-linked files are set to stay on the array")
+                return "(hard-linked)"
+        elif (settings.get('create_plexcached_backups', True)
+                and name_bytes(name + PLEXCACHED_EXTENSION) > name_max(os.path.dirname(array_path))):
+            logging.warning(f"Skipping pinned {name}: its name is too long to add "
+                            f"{PLEXCACHED_EXTENSION} for the backup (#250)")
+            return "(name too long for a .plexcached backup)"
+        return None
+
+    @staticmethod
+    def _array_original(array_path: str) -> Optional[str]:
+        """The array file to back up or remove once its cache copy is in place.
+
+        A /mnt/user/ path (a share detected as ZFS pool-only) shows the cache
+        copy as soon as that exists, so renaming or deleting there could hit
+        the new copy. Use the array-direct file, as a normal run does; None
+        when there isn't one.
+        """
+        if not array_path.startswith('/mnt/user/'):
+            return array_path
+        if not os.path.exists('/mnt/user0'):
+            raise IOError("/mnt/user0 is not accessible, so the array file can't be backed up "
+                          "safely. If running in Docker, mount /mnt/user0 as a volume.")
+        user0_path = '/mnt/user0/' + array_path[len('/mnt/user/'):]
+        return user0_path if os.path.isfile(user0_path) else None
+
+    def _settle_pinned_original(self, original: str) -> Optional[int]:
+        """Back up or remove the array file after its cache copy is in place.
+
+        Follows a normal run: a symlink is removed, since a renamed link backs
+        up nothing (#246); a hard-linked file loses this link only; otherwise
+        it becomes ``.plexcached``, or is deleted when backups are off.
+        Returns the inode of a removed hard link, for the move back.
+        """
+        name = os.path.basename(original)
+        try:
+            if os.path.islink(original):
+                target = os.readlink(original)
+                os.remove(original)
+                logging.info(f"Removed symlink {name} -> {target} instead of keeping it as a .plexcached backup")
+                return None
+            info = os.stat(original)
+            if info.st_nlink > 1:
+                os.remove(original)
+                logging.debug(f"Deleted array link (hard-linked file, seed copy preserved): {original}")
+                return info.st_ino
+            if self._load_settings().get('create_plexcached_backups', True):
+                os.rename(original, original + PLEXCACHED_EXTENSION)
+            else:
+                os.remove(original)
+                logging.debug(f"Deleted array file (backups disabled): {original}")
+        except OSError as e:
+            logging.warning(f"Cached {name}, but could not back up or remove the array original: {e}")
+        return None
+
     def _cache_one_pinned(self, cache_path: str, array_path: str, source: str,
-                          bytes_progress_callback: Optional[Callable] = None) -> Optional[str]:
+                          bytes_progress_callback: Optional[Callable] = None,
+                          original_inodes: Optional[Dict[str, int]] = None) -> Optional[str]:
         """Copy one pinned file to the cache. Returns an error, or None once it's in place.
 
         Writes to a dot-prefixed partial name and renames it into place, as a
@@ -2108,8 +2179,12 @@ class MaintenanceService:
         pool copy, so the real name must never be visible empty or
         half-written (#207). A crash leaves only the partial, which the next
         run's stale-partial sweep removes.
+
+        ``original_inodes`` collects cache path -> inode for hard-linked files.
         """
         name = os.path.basename(cache_path)
+        # Before copying, so a file that can't be handled safely costs nothing
+        original = self._array_original(array_path) if source == array_path else None
         create_dir_with_ownership(os.path.dirname(cache_path), source)
         src_size = os.path.getsize(source)
         partial_path = get_partial_cache_path(cache_path)
@@ -2128,12 +2203,17 @@ class MaintenanceService:
                 pass
             raise
 
-        # If source was the real array file, rename to .plexcached as backup
-        if source == array_path:
-            try:
-                os.rename(array_path, array_path + ".plexcached")
-            except OSError as e:
-                logging.warning(f"Could not create .plexcached backup for {name}: {e}")
+        if original:
+            inode = self._settle_pinned_original(original)
+            if inode is not None and original_inodes is not None:
+                original_inodes[cache_path] = inode
+
+        # "Use symlinks": keep the original location working for Plex. Unraid
+        # shares already show the cache copy at that path.
+        if (self._load_settings().get('use_symlinks', False)
+                and not array_path.startswith(('/mnt/user/', '/mnt/user0/'))
+                and (os.path.islink(array_path) or not os.path.exists(array_path))):
+            FileMover._create_symlink(array_path, cache_path)
         return None
 
     def _playing_cache_paths(self) -> Set[str]:
@@ -2182,10 +2262,11 @@ class MaintenanceService:
         """Copy currently-pinned media from array to cache (missing files only).
 
         Resolves the pinned set via PinnedService, skips any files already on
-        cache, and copies the rest from the array. When the source is a real
-        array file, it's renamed to ``.plexcached`` as a backup (mirroring the
-        normal caching flow). Copied files are added to the exclude list and
-        timestamps so the Unraid mover leaves them in place.
+        cache, and copies the rest from the array. The array file is then
+        treated as in a normal run: hard links, symlinks and the backup setting
+        decide what happens to it (_settle_pinned_original). Copied files are
+        added to the exclude list and timestamps so the Unraid mover leaves them
+        in place.
 
         ``affected_paths`` on the result are the cache paths that were newly
         cached — the runner uses this to write "Cached" activity entries.
@@ -2217,7 +2298,33 @@ class MaintenanceService:
             for cache_path in skipped_playing:
                 logging.info(f"Skipping pinned {os.path.basename(cache_path)}: it is playing")
 
-        if not missing and not skipped_playing:
+        # Pre-resolve sources (prefer real file, fall back to .plexcached) and total
+        # bytes, leaving out files a normal run wouldn't cache
+        skipped: Dict[str, int] = {"while playing": len(skipped_playing)}
+        sources: Dict[str, str] = {}
+        total_bytes = 0
+        to_cache: List[str] = []
+        for cache_path in missing:
+            array_path = self._cache_to_array_path(cache_path)
+            candidate = None
+            if array_path and os.path.exists(array_path):
+                candidate = array_path
+                reason = self._pinned_skip_reason(array_path)
+                if reason:
+                    skipped[reason] = skipped.get(reason, 0) + 1
+                    continue
+            elif array_path and os.path.exists(array_path + ".plexcached"):
+                candidate = array_path + ".plexcached"
+            to_cache.append(cache_path)
+            if candidate:
+                sources[cache_path] = candidate
+                try:
+                    total_bytes += os.path.getsize(candidate)
+                except OSError:
+                    pass
+        missing = to_cache
+
+        if not missing and not any(skipped.values()):
             return ActionResult(
                 success=True,
                 message="All pinned media already on cache",
@@ -2228,29 +2335,11 @@ class MaintenanceService:
             return ActionResult(
                 success=True,
                 message=self._cache_pinned_message(
-                    "Would cache" if dry_run else "Cached", len(missing), len(skipped_playing)),
+                    "Would cache" if dry_run else "Cached", len(missing), skipped),
                 affected_count=len(missing) if dry_run else 0,
             )
 
-        # Pre-resolve sources (prefer real file, fall back to .plexcached) and total bytes
-        sources: Dict[str, str] = {}
-        total_bytes = 0
-        for cache_path in missing:
-            array_path = self._cache_to_array_path(cache_path)
-            if not array_path:
-                continue
-            candidate = None
-            if os.path.exists(array_path):
-                candidate = array_path
-            elif os.path.exists(array_path + ".plexcached"):
-                candidate = array_path + ".plexcached"
-            if candidate:
-                sources[cache_path] = candidate
-                try:
-                    total_bytes += os.path.getsize(candidate)
-                except OSError:
-                    pass
-
+        original_inodes: Dict[str, int] = {}
         if bytes_progress_callback and total_bytes > 0:
             bytes_progress_callback(0, total_bytes)
 
@@ -2274,7 +2363,7 @@ class MaintenanceService:
                             return (cache_path, False, f"{os.path.basename(cache_path)}: Not found on array")
 
                     worker_cb = aggregator.make_worker_callback() if aggregator else None
-                    error = self._cache_one_pinned(cache_path, array_path, source, worker_cb)
+                    error = self._cache_one_pinned(cache_path, array_path, source, worker_cb, original_inodes)
                     if error:
                         return (cache_path, False, error)
                     return (cache_path, True, None)
@@ -2288,12 +2377,12 @@ class MaintenanceService:
 
             if successful_paths:
                 self._batch_add_to_exclude(successful_paths)
-                self._batch_add_to_timestamps(successful_paths)
+                self._batch_add_to_timestamps(successful_paths, original_inodes)
 
             logging.info(f"cache_pinned complete: Cached {len(successful_paths)} file(s), {len(errors)} errors")
             return ActionResult(
                 success=len(errors) == 0,
-                message=self._cache_pinned_message("Cached", len(successful_paths), len(skipped_playing)),
+                message=self._cache_pinned_message("Cached", len(successful_paths), skipped),
                 affected_count=len(successful_paths),
                 errors=errors,
                 affected_paths=successful_paths,
@@ -2334,9 +2423,9 @@ class MaintenanceService:
                     total = total_bytes
                     def _per_file_cb(copied: int, fsize: int, base=base, total=total):
                         bytes_progress_callback(base + copied, total)
-                    error = self._cache_one_pinned(cache_path, array_path, source, _per_file_cb)
+                    error = self._cache_one_pinned(cache_path, array_path, source, _per_file_cb, original_inodes)
                 else:
-                    error = self._cache_one_pinned(cache_path, array_path, source, bytes_progress_callback)
+                    error = self._cache_one_pinned(cache_path, array_path, source, bytes_progress_callback, original_inodes)
                 bytes_copied_so_far += src_size
                 if error:
                     errors.append(error)
@@ -2350,12 +2439,12 @@ class MaintenanceService:
 
         if affected_paths:
             self._batch_add_to_exclude(affected_paths)
-            self._batch_add_to_timestamps(affected_paths)
+            self._batch_add_to_timestamps(affected_paths, original_inodes)
 
         logging.info(f"cache_pinned complete: Cached {len(affected_paths)} file(s), {len(errors)} errors")
         return ActionResult(
             success=len(errors) == 0,
-            message=self._cache_pinned_message("Cached", len(affected_paths), len(skipped_playing)),
+            message=self._cache_pinned_message("Cached", len(affected_paths), skipped),
             affected_count=len(affected_paths),
             errors=errors,
             affected_paths=affected_paths,
@@ -2379,8 +2468,12 @@ class MaintenanceService:
         with open(self.timestamps_file, 'w', encoding='utf-8') as f:
             json.dump(timestamps, f, indent=2)
 
-    def _batch_add_to_timestamps(self, paths: List[str]):
-        """Add multiple files to timestamps.json in one read-merge-write."""
+    def _batch_add_to_timestamps(self, paths: List[str], original_inodes: Optional[Dict[str, int]] = None):
+        """Add multiple files to timestamps.json in one read-merge-write.
+
+        ``original_inodes`` holds the inode of hard-linked originals, which the
+        move back uses to link to the remaining copy instead of copying.
+        """
         timestamps = {}
         if self.timestamps_file.exists():
             try:
@@ -2391,7 +2484,9 @@ class MaintenanceService:
 
         now = datetime.now().isoformat()
         for path in paths:
-            timestamps[path] = now
+            inode = (original_inodes or {}).get(path)
+            timestamps[path] = now if inode is None else {
+                "cached_at": now, "source": "unknown", "original_inode": inode}
 
         with open(self.timestamps_file, 'w', encoding='utf-8') as f:
             json.dump(timestamps, f, indent=2)
