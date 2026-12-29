@@ -15,6 +15,7 @@ from web.config import DATA_DIR, CONFIG_DIR, SETTINGS_FILE
 # reads CacheConfig, so anything hardcoded here can disagree with what runs.
 from core.config import CacheConfig, PlexConfig
 from core.system_utils import get_disk_usage, detect_zfs, get_array_direct_path, parse_size_bytes, format_bytes, translate_container_to_host_path, translate_host_to_container_path, remove_from_exclude_file, remove_from_timestamps_file, apply_file_ownership, create_dir_with_ownership, cleanup_empty_parent_folders, resolve_cache_boundary
+from core.media_versions import existing_media, make_version_check
 from core.file_operations import get_media_identity, find_matching_plexcached, save_json_atomically, SUBTITLE_EXTENSIONS, is_video_file
 
 
@@ -2061,6 +2062,7 @@ class CacheService:
             return result
 
         # Check each candidate against Plex
+        version_exists = make_version_check(path_mappings)
         for cache_path, rating_key, old_real_path in candidates:
             try:
                 item = plex.fetchItem(int(rating_key))
@@ -2070,7 +2072,8 @@ class CacheService:
 
             # Get current file path from Plex (returns plex-internal path)
             try:
-                new_plex_path = item.media[0].parts[0].file
+                # Plex can list the replaced file first until its trash is emptied
+                new_plex_path = existing_media(list(item.media), version_exists)[0].parts[0].file
             except (IndexError, AttributeError):
                 logger.debug(f"Upgrade check: no file path for rating_key={rating_key}")
                 continue

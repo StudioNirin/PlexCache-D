@@ -31,6 +31,7 @@ from core.system_utils import SystemDetector, FileUtils, SingleInstanceLock, get
 from core.plex_api import PlexManager, OnDeckItem
 from core.jellyfin_api import ActiveSessions, JellyfinManager
 from core.file_operations import MultiPathModifier, SiblingFileFinder, FileFilter, FileMover, PlexcachedRestorer, CacheTimestampTracker, WatchlistTracker, OnDeckTracker, CachePriorityManager, PlexcachedMigration, get_media_identity, find_matching_plexcached, is_directory_level_file, is_video_file, save_json_atomically
+from core.media_versions import drop_deleted_versions, make_version_check
 from core.pinned_media import PinnedMediaTracker, resolve_pins_to_paths
 
 
@@ -1222,6 +1223,12 @@ class PlexCacheApp:
             logging.info(f"[FETCH] Jellyfin OnDeck: {len(jellyfin_items)} items")
             ondeck_items_list.extend(jellyfin_items)
 
+        # Before the tracker and upgrade detection see them: a replaced file that
+        # Plex still lists would hide the upgrade (#268)
+        ondeck_items_list = drop_deleted_versions(
+            ondeck_items_list, lambda i: i.rating_key, lambda i: i.file_path,
+            self._version_check())
+
         # Extract just the file paths for path modification
         ondeck_files = [item.file_path for item in ondeck_items_list]
 
@@ -1425,6 +1432,10 @@ class PlexCacheApp:
                 self.file_filter.set_media_info_map(self.media_info_map)
                 self._check_files_to_move_back_to_array()
 
+    def _version_check(self):
+        """Check for versions Plex still lists after their file was deleted."""
+        return make_version_check(self.file_path_modifier.all_mappings)
+
     def _process_pinned_media(self, modified_paths: Dict[str, None]) -> None:
         """Resolve pinned media to real-path file set and merge into the run.
 
@@ -1470,6 +1481,7 @@ class PlexCacheApp:
                 # default (False) so loading a page can't delete a pin whose
                 # item is only transiently missing from Plex.
                 prune=True,
+                version_exists=self._version_check(),
             )
         except Exception as e:
             logging.error(
@@ -1610,6 +1622,10 @@ class PlexCacheApp:
                 self.config_manager.plex.skip_watchlist,
                 home_users=home_users
             ))
+            # Items are (file_path, username, watchlisted_at, episode_info, rating_key, media_type)
+            version_exists = self._version_check()
+            fetched_watchlist = drop_deleted_versions(
+                fetched_watchlist, lambda i: i[4], lambda i: i[0], version_exists)
 
             for item in fetched_watchlist:
                 if self.should_stop:
@@ -1653,6 +1669,8 @@ class PlexCacheApp:
                             rss_url=self.config_manager.cache.remote_watchlist_rss_url
                         )
                     )
+                    remote_items = drop_deleted_versions(
+                        remote_items, lambda i: i[4], lambda i: i[0], version_exists)
                     logging.debug(f"Found {len(remote_items)} remote watchlist items from RSS")
                     rss_expired_count = 0
                     for item in remote_items:

@@ -36,6 +36,7 @@ except ImportError:  # Windows dev machines; the app itself runs on Linux
     fcntl = None
 
 from core.file_operations import JSONTracker
+from core.media_versions import VersionCheck, existing_media
 
 # Retry settings for transient local-Plex network errors during pin resolution.
 # Runs inside the audit loop (every ~5 min), so short, bounded retries are
@@ -102,7 +103,8 @@ def _media_sort_key(media: Any) -> tuple:
     return (rank, bitrate, _media_total_size(media))
 
 
-def select_media_version(item: Any, preference: str = "highest") -> Any:
+def select_media_version(item: Any, preference: str = "highest",
+                         version_exists: Optional[VersionCheck] = None) -> Any:
     """Pick exactly one Media object from a Plex item per the user preference.
 
     Args:
@@ -110,6 +112,8 @@ def select_media_version(item: Any, preference: str = "highest") -> Any:
         preference: One of ``highest``, ``lowest``, ``1080p``, ``720p``,
             ``4k``, ``first``. Case-insensitive. Unknown values fall back
             to ``first`` with a warning.
+        version_exists: When given, versions whose file is gone are left out
+            as long as another one is there (see core/media_versions.py).
 
     Returns:
         The chosen Media object.
@@ -122,6 +126,7 @@ def select_media_version(item: Any, preference: str = "highest") -> Any:
         title = getattr(item, "title", "?")
         raise ValueError(f"Pinned item '{title}' has no media versions")
 
+    medias = existing_media(medias, version_exists)
     if len(medias) == 1:
         return medias[0]
 
@@ -163,7 +168,8 @@ def _extract_paths(media: Any) -> List[str]:
     return [p.file for p in (getattr(media, "parts", None) or []) if getattr(p, "file", None)]
 
 
-def _resolve_episodes(episodes: List[Any], preference: str) -> List[str]:
+def _resolve_episodes(episodes: List[Any], preference: str,
+                      version_exists: Optional[VersionCheck] = None) -> List[str]:
     """Run select_media_version over a list of episodes and collect file paths.
 
     Skips (with a warning) any episode that has no media attached.
@@ -171,7 +177,7 @@ def _resolve_episodes(episodes: List[Any], preference: str) -> List[str]:
     paths: List[str] = []
     for ep in episodes:
         try:
-            media = select_media_version(ep, preference)
+            media = select_media_version(ep, preference, version_exists)
         except ValueError as e:
             logging.warning(
                 f"Skipping pinned episode '{getattr(ep, 'title', '?')}': {e}"
@@ -181,19 +187,21 @@ def _resolve_episodes(episodes: List[Any], preference: str) -> List[str]:
     return paths
 
 
-def _resolve_item_to_paths(item: Any, pin_type: str, preference: str) -> List[str]:
+def _resolve_item_to_paths(item: Any, pin_type: str, preference: str,
+                           version_exists: Optional[VersionCheck] = None) -> List[str]:
     """Walk a Plex item of the given scope and return all file paths to cache.
 
     Args:
         item: plexapi object (Movie, Show, Season, or Episode).
         pin_type: One of ``movie``, ``show``, ``season``, ``episode``.
         preference: Value from ``pinned_preferred_resolution``.
+        version_exists: Passed to select_media_version().
 
     Returns:
         A list of plex-form file paths (strings). Empty list if nothing resolves.
     """
     if pin_type in ("movie", "episode"):
-        media = select_media_version(item, preference)
+        media = select_media_version(item, preference, version_exists)
         return _extract_paths(media)
 
     if pin_type == "season":
@@ -205,7 +213,7 @@ def _resolve_item_to_paths(item: Any, pin_type: str, preference: str) -> List[st
                 f"'{getattr(item, 'title', '?')}': {e}"
             )
             return []
-        return _resolve_episodes(episodes, preference)
+        return _resolve_episodes(episodes, preference, version_exists)
 
     if pin_type == "show":
         paths: List[str] = []
@@ -226,7 +234,7 @@ def _resolve_item_to_paths(item: Any, pin_type: str, preference: str) -> List[st
                     f"'{getattr(season, 'title', '?')}': {e}"
                 )
                 continue
-            paths.extend(_resolve_episodes(episodes, preference))
+            paths.extend(_resolve_episodes(episodes, preference, version_exists))
         return paths
 
     raise ValueError(f"Unknown pin_type: {pin_type!r}")
@@ -237,6 +245,7 @@ def resolve_pins_to_paths(
     tracker: "PinnedMediaTracker",
     preference: str = "highest",
     prune: bool = False,
+    version_exists: Optional[VersionCheck] = None,
 ) -> Tuple[List[Tuple[str, str, str]], List[str]]:
     """Resolve every pin in the tracker to its file paths.
 
@@ -257,6 +266,10 @@ def resolve_pins_to_paths(
             mid-upgrade — which would silently and permanently drop the pin.
             Pass True only from the CLI/scheduled run, where the removal is
             logged and reported.
+        version_exists: Leaves out versions whose file is gone, so a pin
+            follows an upgrade before Plex empties its trash. Every caller
+            that compares pinned paths should pass it, or they can disagree
+            on which file is pinned.
 
     Returns:
         ``(resolved, orphaned)`` where:
@@ -352,7 +365,7 @@ def resolve_pins_to_paths(
             continue
 
         try:
-            paths = _resolve_item_to_paths(item, pin_type, preference)
+            paths = _resolve_item_to_paths(item, pin_type, preference, version_exists)
         except Exception as e:
             logging.error(
                 f"Failed to resolve pinned {pin_type} '{title}' "

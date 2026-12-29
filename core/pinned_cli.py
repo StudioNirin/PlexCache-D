@@ -5,6 +5,7 @@ import sys
 from typing import Any, Optional
 
 from core.config import ConfigManager
+from core.media_versions import make_version_check
 from core.pinned_media import (
     PinnedMediaTracker,
     compute_budget_state,
@@ -47,7 +48,8 @@ def _preflight_budget(
 
     # Sum bytes for pins already on disk.
     try:
-        resolved, _orphaned = resolve_pins_to_paths(plex, tracker, preference)
+        resolved, _orphaned = resolve_pins_to_paths(
+            plex, tracker, preference, version_exists=make_version_check(path_mappings))
     except Exception as e:
         logging.debug(f"Budget preflight: resolver failed, assuming zero current pinned bytes: {e}")
         resolved = []
@@ -122,7 +124,10 @@ def handle_list_pins(config_manager: ConfigManager) -> None:
     if plex:
         preference = config_manager.plex.pinned_preferred_resolution
         from core.pinned_media import resolve_pins_to_paths
-        resolved, orphaned = resolve_pins_to_paths(plex, tracker, preference)
+        resolved, orphaned = resolve_pins_to_paths(
+            plex, tracker, preference,
+            version_exists=make_version_check(
+                (config_manager.settings_data or {}).get("path_mappings", [])))
         if resolved:
             print(f"\n  Resolved to {len(resolved)} file(s) (preference: {preference})")
         if orphaned:
