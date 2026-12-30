@@ -1,7 +1,15 @@
 <div class="stats-header">
     <span class="text-muted" style="font-size: 0.85rem;">
-        {% if cache_age %}Updated {{ cache_age }}{% else %}Loading...{% endif %}
+        {% if cache_age %}Updated {{ cache_age }}{% if refreshing %}, refreshing…{% endif %}{% else %}Loading...{% endif %}
     </span>
+    {% if refreshing %}
+    {# Answers 204 until the fresh numbers are in, then replaces this container #}
+    <div hidden
+         hx-get="/api/dashboard/stats-content?waiting=true"
+         hx-trigger="every 3s"
+         hx-target="#stats-container"
+         hx-swap="innerHTML"></div>
+    {% endif %}
     <button class="btn btn-sm btn-secondary"
             hx-post="/refresh-stats"
             hx-target="#stats-container"

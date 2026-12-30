@@ -18,7 +18,7 @@ from web.services.duplicate_service import get_duplicate_service
 from core.system_utils import format_duration, format_cache_age
 from web.dependencies import parse_form
 from web.services.operation_runner import get_operation_runner
-from web.services.web_cache import get_web_cache_service, CACHE_KEY_MAINTENANCE_AUDIT, CACHE_KEY_MAINTENANCE_HEALTH, CACHE_KEY_DASHBOARD_STATS
+from web.services.web_cache import get_web_cache_service, CACHE_KEY_DASHBOARD_STATS
 
 logger = logging.getLogger(__name__)
 
@@ -51,13 +51,6 @@ _audit_cache_lock = __import__('threading').Lock()
 AUDIT_CACHE_TTL_SECONDS = 300  # 5 minutes
 
 
-def _get_cache_age_display(key: str) -> Optional[str]:
-    """Get human-readable cache age for a key"""
-    web_cache = get_web_cache_service()
-    _, updated_at = web_cache.get_with_age(key)
-    return format_cache_age(updated_at)
-
-
 def _invalidate_caches():
     """Invalidate all related caches after a maintenance action"""
     # Clear in-memory audit cache
@@ -65,11 +58,8 @@ def _invalidate_caches():
         _audit_results_cache["results"] = None
         _audit_results_cache["updated_at"] = None
 
-    # Clear web caches
-    web_cache = get_web_cache_service()
-    web_cache.invalidate(CACHE_KEY_MAINTENANCE_AUDIT)
-    web_cache.invalidate(CACHE_KEY_MAINTENANCE_HEALTH)
-    web_cache.invalidate(CACHE_KEY_DASHBOARD_STATS)
+    # Clear web cache
+    get_web_cache_service().invalidate(CACHE_KEY_DASHBOARD_STATS)
 
 
 def _get_cached_audit_results(force_refresh: bool = False):
@@ -94,11 +84,9 @@ def _get_cached_audit_results(force_refresh: bool = False):
         _audit_results_cache["results"] = results
         _audit_results_cache["updated_at"] = now
 
-        # Update the health summary in web cache and invalidate dashboard stats
-        # so Dashboard will show fresh health data on next load
-        web_cache = get_web_cache_service()
-        web_cache.set(CACHE_KEY_MAINTENANCE_HEALTH, service.get_health_summary())
-        web_cache.invalidate(CACHE_KEY_DASHBOARD_STATS)
+        # Invalidate dashboard stats so Dashboard will show fresh health data
+        # on next load
+        get_web_cache_service().invalidate(CACHE_KEY_DASHBOARD_STATS)
 
         return results, now
 

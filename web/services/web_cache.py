@@ -44,8 +44,20 @@ class WebCacheService:
     # Default TTL of 5 minutes
     DEFAULT_TTL_SECONDS = 300
 
-    # Background refresh interval (5 minutes)
+    # Background refresh interval while the web UI is open (5 minutes)
     REFRESH_INTERVAL_SECONDS = 300
+
+    # Background refresh interval while nobody is using the web UI (1 hour).
+    # Never "off": the audit also moves tracking to files Sonarr/Radarr replaced,
+    # which keeps the Unraid mover away from them.
+    IDLE_REFRESH_INTERVAL_SECONDS = 3600
+
+    # How long after its last request the web UI still counts as open. Open
+    # pages poll every few seconds (about once a minute in a hidden tab).
+    UI_ACTIVE_WINDOW_SECONDS = 300
+
+    # Wait this long before an on-demand refresh is tried again
+    ON_DEMAND_RETRY_SECONDS = 60
 
     def __init__(self):
         self._cache: Dict[str, CacheEntry] = {}
@@ -53,6 +65,12 @@ class WebCacheService:
         self._refresh_thread: Optional[threading.Thread] = None
         self._stop_refresh = threading.Event()
         self._refresh_callbacks: Dict[str, Callable] = {}
+        # Held while data is being computed, so two callers never audit at once
+        self.compute_lock = threading.Lock()
+        self._on_demand_thread: Optional[threading.Thread] = None
+        self._on_demand_started: Optional[float] = None
+        self._last_ui_activity: Optional[float] = None
+        self._last_refresh = time.monotonic()
         self._disk_cache_file = DATA_DIR / "web_ui_cache.json"
 
         # Load from disk on init
@@ -102,6 +120,8 @@ class WebCacheService:
         """
         with self._lock:
             self._cache[key] = CacheEntry(data=data, updated_at=datetime.now())
+            if key in self._refresh_callbacks:
+                self._last_refresh = time.monotonic()
 
         if save_to_disk:
             self._save_to_disk()
@@ -160,8 +180,9 @@ class WebCacheService:
         https://github.com/StudioNirin/PlexCache-R/issues/136.
         """
         start = time.monotonic()
-        for key in self._refresh_callbacks:
-            self.refresh(key)
+        with self.compute_lock:
+            for key in self._refresh_callbacks:
+                self.refresh(key)
         elapsed = time.monotonic() - start
         if elapsed > self.REFRESH_INTERVAL_SECONDS:
             logger.warning(
@@ -171,34 +192,82 @@ class WebCacheService:
                 elapsed, self.REFRESH_INTERVAL_SECONDS,
             )
 
-    def start_background_refresh(self, interval_seconds: Optional[int] = None):
-        """
-        Start background thread that periodically refreshes all cached data.
+    def refresh_in_background(self, key: str) -> bool:
+        """Refresh one key in a background thread, unless that is already happening.
 
-        Args:
-            interval_seconds: Refresh interval (None = use default)
+        Returns:
+            True while a refresh is running, False if none is (the last one ended
+            less than ``ON_DEMAND_RETRY_SECONDS`` ago without fresh data).
+        """
+        with self._lock:
+            if self._on_demand_thread and self._on_demand_thread.is_alive():
+                return True
+
+            now = time.monotonic()
+            if (self._on_demand_started is not None
+                    and now - self._on_demand_started < self.ON_DEMAND_RETRY_SECONDS):
+                return False
+            self._on_demand_started = now
+
+            def run():
+                with self.compute_lock:
+                    # Someone else may have refreshed it while we waited
+                    if self.get(key) is None:
+                        self.refresh(key)
+
+            self._on_demand_thread = threading.Thread(target=run, daemon=True, name="WebCacheOnDemand")
+            self._on_demand_thread.start()
+            return True
+
+    def note_ui_activity(self):
+        """Record that someone is using the web UI."""
+        self._last_ui_activity = time.monotonic()
+
+    def is_ui_active(self) -> bool:
+        """Whether the web UI has been used recently."""
+        last = self._last_ui_activity
+        return last is not None and time.monotonic() - last < self.UI_ACTIVE_WINDOW_SECONDS
+
+    def seconds_until_refresh(self) -> float:
+        """Time left until the next background refresh is due (0 = due now)."""
+        interval = self.REFRESH_INTERVAL_SECONDS if self.is_ui_active() else self.IDLE_REFRESH_INTERVAL_SECONDS
+        return max(0.0, self._last_refresh + interval - time.monotonic())
+
+    def start_background_refresh(self):
+        """Start the background thread that refreshes all cached data.
+
+        Runs every ``REFRESH_INTERVAL_SECONDS`` while the web UI is in use and every
+        ``IDLE_REFRESH_INTERVAL_SECONDS`` otherwise.
         """
         if self._refresh_thread and self._refresh_thread.is_alive():
             return  # Already running
 
-        if interval_seconds is None:
-            interval_seconds = self.REFRESH_INTERVAL_SECONDS
-
         self._stop_refresh.clear()
 
-        def refresh_loop():
-            while not self._stop_refresh.is_set():
-                # Wait for interval or stop signal
-                if self._stop_refresh.wait(timeout=interval_seconds):
-                    break  # Stop signal received
+        # Count from the data loaded from disk, so restarts don't stretch the interval
+        with self._lock:
+            ages = [self._cache[key].age_seconds() for key in self._refresh_callbacks if key in self._cache]
+        if ages:
+            self._last_refresh = time.monotonic() - max(0.0, max(ages))
 
-                # Refresh all registered callbacks
-                logger.info("Background refresh triggered at %s", datetime.now().strftime('%H:%M:%S'))
-                self.refresh_all()
+        def refresh_loop():
+            # Always wait before the first refresh: startup has its own (init_web_cache)
+            wait = self.REFRESH_INTERVAL_SECONDS
+            while not self._stop_refresh.wait(timeout=wait):
+                if self.seconds_until_refresh() <= 0:
+                    logger.info("Background refresh triggered at %s", datetime.now().strftime('%H:%M:%S'))
+                    self.refresh_all()
+                    # Counts from the attempt, so a failing refresh isn't retried in a loop
+                    self._last_refresh = time.monotonic()
+                # Wake at least every 5 minutes to notice that the UI was opened
+                wait = max(1.0, min(self.REFRESH_INTERVAL_SECONDS, self.seconds_until_refresh()))
 
         self._refresh_thread = threading.Thread(target=refresh_loop, daemon=True, name="WebCacheRefresh")
         self._refresh_thread.start()
-        logger.info("Background refresh started (interval: %ds)", interval_seconds)
+        logger.info(
+            "Background refresh started (every %ds while the web UI is in use, every %ds otherwise)",
+            self.REFRESH_INTERVAL_SECONDS, self.IDLE_REFRESH_INTERVAL_SECONDS,
+        )
 
     def stop_background_refresh(self):
         """Stop the background refresh thread"""
@@ -217,6 +286,8 @@ class WebCacheService:
 
             with self._lock:
                 for key, entry_data in disk_data.items():
+                    if key in _RETIRED_CACHE_KEYS:
+                        continue
                     # Parse the stored datetime
                     updated_at = datetime.fromisoformat(entry_data['updated_at'])
                     self._cache[key] = CacheEntry(
@@ -255,8 +326,9 @@ class WebCacheService:
 
 # Cache keys
 CACHE_KEY_DASHBOARD_STATS = "dashboard_stats"
-CACHE_KEY_MAINTENANCE_AUDIT = "maintenance_audit"
-CACHE_KEY_MAINTENANCE_HEALTH = "maintenance_health"
+
+# Written to disk by earlier versions, no longer used
+_RETIRED_CACHE_KEYS = {"maintenance_audit", "maintenance_health"}
 
 
 def _compute_dashboard_stats() -> dict:
@@ -334,30 +406,47 @@ def _compute_dashboard_stats() -> dict:
     return stats
 
 
-def get_dashboard_stats(use_cache: bool = True) -> tuple:
-    """Return (stats_dict, cache_age_display). Reads from cache when use_cache is True.
+def _compute_and_store_dashboard_stats() -> dict:
+    stats = _compute_dashboard_stats()
+    get_web_cache_service().set(CACHE_KEY_DASHBOARD_STATS, stats)
+    return stats
 
-    Cached entries missing recent fields are invalidated and recomputed.
+
+def get_dashboard_stats(use_cache: bool = True) -> tuple:
+    """Return (stats_dict, cache_age_display, refreshing).
+
+    With use_cache, older numbers are returned right away and ``refreshing`` is True
+    while fresh ones are being computed in the background. Numbers are computed on
+    the spot when there are none, or when they lack recent fields.
     """
     web_cache = get_web_cache_service()
 
-    if use_cache:
-        cached_stats = web_cache.get(CACHE_KEY_DASHBOARD_STATS)
-        if cached_stats:
-            _, updated_at = web_cache.get_with_age(CACHE_KEY_DASHBOARD_STATS)
-            cache_age = format_cache_age(updated_at)
-            # Stale cache from older fieldset — recompute fresh
-            if "health_duplicate_count" not in cached_stats:
-                web_cache.invalidate(CACHE_KEY_DASHBOARD_STATS)
-            else:
-                # Override non-cacheable live flag
-                from web.services import get_operation_runner
-                cached_stats["is_running"] = get_operation_runner().is_running
-                return cached_stats, cache_age
+    if not use_cache:
+        with web_cache.compute_lock:
+            return _compute_and_store_dashboard_stats(), "just now", False
 
-    stats = _compute_dashboard_stats()
-    web_cache.set(CACHE_KEY_DASHBOARD_STATS, stats)
-    return stats, "just now"
+    def cached():
+        data, updated_at = web_cache.get_with_age(CACHE_KEY_DASHBOARD_STATS)
+        # Stale cache from older fieldset: recompute fresh
+        return (data, updated_at) if data and "health_duplicate_count" in data else (None, None)
+
+    stats, updated_at = cached()
+    if stats is None:
+        with web_cache.compute_lock:
+            # Another request may have computed them while we waited
+            stats, updated_at = cached()
+            if stats is None:
+                return _compute_and_store_dashboard_stats(), "just now", False
+
+    refreshing = False
+    if web_cache.get(CACHE_KEY_DASHBOARD_STATS) is None:
+        refreshing = web_cache.refresh_in_background(CACHE_KEY_DASHBOARD_STATS)
+
+    # Override non-cacheable live flag
+    from web.services import get_operation_runner
+    stats["is_running"] = get_operation_runner().is_running
+    return stats, format_cache_age(updated_at), refreshing
+
 
 # Singleton instance
 _web_cache_service: Optional[WebCacheService] = None
@@ -381,51 +470,13 @@ def init_web_cache():
     """
     service = get_web_cache_service()
 
-    # Import here to avoid circular imports
-    from web.services.maintenance_service import get_maintenance_service
-
-    maintenance_svc = get_maintenance_service()
-
-    def refresh_maintenance_audit():
-        """Refresh maintenance audit - convert to dict for serialization"""
-        results = maintenance_svc.run_full_audit()
-        return _audit_results_to_dict(results)
-
-    def refresh_maintenance_health():
-        """Refresh maintenance health summary"""
-        return maintenance_svc.get_health_summary()
-
     service.register_refresh_callback(CACHE_KEY_DASHBOARD_STATS, _compute_dashboard_stats)
-    service.register_refresh_callback(CACHE_KEY_MAINTENANCE_AUDIT, refresh_maintenance_audit)
-    service.register_refresh_callback(CACHE_KEY_MAINTENANCE_HEALTH, refresh_maintenance_health)
 
     # Do initial refresh in background if cache is empty or very stale (> 1 hour)
-    def initial_refresh():
-        for key in [CACHE_KEY_DASHBOARD_STATS, CACHE_KEY_MAINTENANCE_HEALTH]:
-            data, updated_at = service.get_with_age(key)
-            if data is None or (updated_at and (datetime.now() - updated_at).total_seconds() > 3600):
-                logger.info("Initial refresh: %s", key)
-                service.refresh(key)
+    if service.get(CACHE_KEY_DASHBOARD_STATS, max_age_seconds=3600) is None:
+        logger.info("Initial refresh: %s", CACHE_KEY_DASHBOARD_STATS)
+        service.refresh_in_background(CACHE_KEY_DASHBOARD_STATS)
 
-    # Run initial refresh in background thread
-    threading.Thread(target=initial_refresh, daemon=True, name="WebCacheInit").start()
-
-    # Start background refresh (every 5 minutes)
     service.start_background_refresh()
 
     return service
-
-
-def _audit_results_to_dict(results) -> dict:
-    """Convert AuditResults to a JSON-serializable dict"""
-    return {
-        'cache_file_count': results.cache_file_count,
-        'exclude_entry_count': results.exclude_entry_count,
-        'timestamp_entry_count': results.timestamp_entry_count,
-        'health_status': results.health_status,
-        'untracked_count': len(results.untracked_files),
-        'orphaned_count': len(results.orphaned_plexcached),
-        'stale_exclude_count': len(results.stale_exclude_entries),
-        'stale_timestamp_count': len(results.stale_timestamp_entries),
-        'duplicates_count': len(results.duplicates),
-    }

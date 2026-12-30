@@ -6,7 +6,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 from fastapi import APIRouter, Depends, Request, Form, Query
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from starlette.datastructures import ImmutableMultiDict
 from typing import List
 from urllib.parse import unquote
@@ -16,7 +16,7 @@ from web.dependencies import parse_form
 from web.services import get_cache_service, get_settings_service, get_operation_runner, get_scheduler_service, ScheduleConfig, get_maintenance_service
 from web.services.cache_service import cached_files_to_dicts, calculate_file_totals
 from web.services.operation_runner import OperationRunner
-from web.services.web_cache import get_web_cache_service, get_dashboard_stats, CACHE_KEY_DASHBOARD_STATS, CACHE_KEY_MAINTENANCE_HEALTH
+from web.services.web_cache import get_dashboard_stats
 
 logger = logging.getLogger(__name__)
 
@@ -40,16 +40,23 @@ def _safe_int(value, default: int) -> int:
 
 
 @router.get("/dashboard/stats-content", response_class=HTMLResponse)
-def dashboard_stats_content(request: Request):
-    """Full dashboard stats container for lazy loading"""
-    stats, cache_age = get_dashboard_stats(use_cache=True)
+def dashboard_stats_content(request: Request, waiting: bool = False):
+    """Full dashboard stats container for lazy loading.
+
+    ``waiting`` is sent by a container that shows older numbers: it gets a 204
+    (htmx swaps nothing) until the fresh ones are in.
+    """
+    stats, cache_age, refreshing = get_dashboard_stats(use_cache=True)
+    if waiting and refreshing:
+        return Response(status_code=204)
 
     return templates.TemplateResponse(
         request,
         "partials/dashboard_stats_container.html",
         {
             "stats": stats,
-            "cache_age": cache_age
+            "cache_age": cache_age,
+            "refreshing": refreshing
         }
     )
 
@@ -57,7 +64,7 @@ def dashboard_stats_content(request: Request):
 @router.get("/dashboard/stats", response_class=HTMLResponse)
 def dashboard_stats(request: Request):
     """Dashboard stats partial for HTMX polling"""
-    stats, _ = get_dashboard_stats(use_cache=True)
+    stats, _, _ = get_dashboard_stats(use_cache=True)
 
     return templates.TemplateResponse(
         request,
