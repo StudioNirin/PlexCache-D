@@ -369,6 +369,20 @@ async def csrf_origin_check(request: Request, call_next):
 
 
 @app.middleware("http")
+async def ui_activity_middleware(request: Request, call_next):
+    """Tell the web cache when someone is using the UI.
+
+    Only page loads and htmx requests count. The Docker health check, API key
+    calls and other scripts don't, so they can't keep the refresh at its
+    5-minute pace.
+    """
+    if (request.headers.get("HX-Request") == "true"
+            or "text/html" in request.headers.get("accept", "")):
+        get_web_cache_service().note_ui_activity()
+    return await call_next(request)
+
+
+@app.middleware("http")
 async def security_headers_middleware(request: Request, call_next):
     """Add security headers to all responses"""
     response = await call_next(request)
