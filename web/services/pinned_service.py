@@ -21,6 +21,7 @@ import os
 import threading
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from core.media_versions import make_version_check
 from core.pinned_media import (
     PinnedMediaTracker,
     VALID_PIN_TYPES,
@@ -471,7 +472,8 @@ class PinnedService:
         try:
             plex = self._get_plex_server()
             if plex is not None:
-                resolved_paths, _ = resolve_pins_to_paths(plex, self._tracker, preference)
+                resolved_paths, _ = resolve_pins_to_paths(
+                    plex, self._tracker, preference, version_exists=self._version_check())
         except Exception as e:
             logger.warning(f"PinnedService.list_pins_with_metadata: resolve failed: {e}")
 
@@ -778,7 +780,8 @@ class PinnedService:
 
         try:
             resolved, _orphaned = resolve_pins_to_paths(
-                server, self._tracker, self._get_preference()
+                server, self._tracker, self._get_preference(),
+                version_exists=self._version_check(),
             )
         except Exception as e:
             logger.warning(
@@ -816,7 +819,8 @@ class PinnedService:
 
         try:
             resolved, _orphaned = resolve_pins_to_paths(
-                plex, self._tracker, self._get_preference()
+                plex, self._tracker, self._get_preference(),
+                version_exists=self._version_check(),
             )
         except Exception as e:
             logger.warning(
@@ -834,6 +838,12 @@ class PinnedService:
             if cache_path and cache_path not in path_map:
                 path_map[cache_path] = (rk, pin_type)
         return path_map
+
+    @staticmethod
+    def _version_check():
+        """Check for versions Plex still lists after their file was deleted."""
+        from web.services import get_settings_service
+        return make_version_check(get_settings_service().get_all().get("path_mappings", []))
 
     @staticmethod
     def _plex_to_cache(plex_path: str, path_mappings: List[Dict]) -> Optional[str]:

@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, List, Optional, Generator, Tuple, Dict, Set
+from typing import Any, Callable, List, Optional, Generator, Tuple, Dict, Set
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
@@ -24,6 +24,8 @@ from plexapi.video import Episode, Movie
 from plexapi.myplex import MyPlexAccount
 from plexapi.exceptions import BadRequest, NotFound
 import requests
+
+from core.media_versions import existing_media
 
 
 # Stable Plex device identity (shared with the OAuth flow in core/setup.py).
@@ -1753,7 +1755,8 @@ class PlexManager:
 
     def get_recently_added_media(self, valid_sections: List[int], days_to_monitor: int,
                                  max_items: int = 100,
-                                 version_preference: str = "highest") -> 'RecentlyAddedResult':
+                                 version_preference: str = "highest",
+                                 version_exists: Optional[Callable[[str], Optional[bool]]] = None) -> 'RecentlyAddedResult':
         """Get recently-added media across enabled libraries (server-wide).
 
         Recently-added is a library-level view, so this uses the main account
@@ -1767,6 +1770,8 @@ class PlexManager:
             version_preference: ``pinned_preferred_resolution`` value used to
                 pick which version represents a multi-version item — the same
                 choice the pin and caching paths make.
+            version_exists: Leaves out versions whose file is gone (see
+                core/media_versions.py), as the pin and caching paths do.
 
         Returns:
             RecentlyAddedResult. ``items`` is newest first, one entry per Plex
@@ -1869,12 +1874,12 @@ class PlexManager:
                 # where the second reads "Pin" but unpins. Multi-PART items
                 # (cd1/cd2) are parts of ONE Media and are all cached together,
                 # so they stay folded into this item's file list.
-                medias = list(_partial_attr(video, 'media') or [])
+                medias = existing_media(list(_partial_attr(video, 'media') or []), version_exists)
                 if not medias:
                     continue
                 try:
                     from core.pinned_media import select_media_version
-                    preferred = select_media_version(video, version_preference)
+                    preferred = select_media_version(video, version_preference, version_exists)
                 except (ValueError, AttributeError, ImportError):
                     preferred = medias[0]
 

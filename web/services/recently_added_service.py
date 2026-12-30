@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from web.config import DATA_DIR, SETTINGS_FILE
+from core.media_versions import make_version_check
 from core.file_operations import is_sidecar_candidate, name_matches_video_stem
 from core.system_utils import get_array_direct_path, format_bytes, format_cache_age
 from core.media_grouping import format_season_range, group_ordered, stable_group_id
@@ -159,7 +160,8 @@ class RecentlyAddedService:
         version_preference = getattr(config.plex, "pinned_preferred_resolution", "highest") or "highest"
         try:
             fetched = plex_manager.get_recently_added_media(
-                valid_sections, days, max_items, version_preference=version_preference
+                valid_sections, days, max_items, version_preference=version_preference,
+                version_exists=make_version_check(config.paths.path_mappings),
             )
         except Exception as e:
             logger.warning(f"RecentlyAddedService: fetch failed: {e}")
