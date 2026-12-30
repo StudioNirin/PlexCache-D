@@ -218,6 +218,17 @@ def _plex_session_files(plex: Any, session: Any) -> List[str]:
 class MaintenanceService:
     """Service for cache auditing and maintenance actions"""
 
+    # Auto-heal of stale tracking entries (see auto_heal_stale_entries).
+    # Grace period: rides out a file that is briefly missing while Sonarr or
+    # Radarr replaces it, short enough that the dashboard is clean again well
+    # before the next run.
+    AUTO_HEAL_GRACE_SECONDS = 30 * 60
+    # Mass-disappearance brake: if more than this share of a tracking file
+    # is stale at once (and more than AUTO_HEAL_GUARD_MIN entries), assume
+    # a mount problem rather than real deletions and leave it alone.
+    AUTO_HEAL_MAX_STALE_RATIO = 0.5
+    AUTO_HEAL_GUARD_MIN = 20
+
     # Chunk size for copy progress reporting (4 MB)
     _COPY_CHUNK_SIZE = 4 * 1024 * 1024
 
@@ -230,6 +241,11 @@ class MaintenanceService:
         self._array_dirs: List[str] = []
         self._settings: Dict = {}
         self._settings_mtime: Optional[float] = None
+        # Auto-heal: when each currently-stale entry was first seen stale
+        # (time.monotonic()). An entry is only removed once it has stayed
+        # stale for AUTO_HEAL_GRACE_SECONDS, see auto_heal_stale_entries().
+        self._auto_heal_lock = threading.Lock()
+        self._auto_heal_first_seen: Dict[str, Dict[str, float]] = {"exclude": {}, "timestamps": {}}
 
     def _load_settings(self) -> Dict:
         """Load settings from plexcache_settings.json.
@@ -2587,6 +2603,240 @@ class MaintenanceService:
                 message=f"Error updating timestamps file: {str(e)}",
                 errors=[str(e)]
             )
+
+    def _remove_exclude_entries(self, container_paths: Set[str]) -> int:
+        """Drop the given entries from the exclude list in one atomic rewrite.
+
+        Matches on the container-form path of each line, so host/container
+        spelling does not matter. Every other line is kept verbatim and in
+        order. Returns the number of lines removed.
+        """
+        if not container_paths or not self.exclude_file.exists():
+            return 0
+        with open(self.exclude_file, 'r', encoding='utf-8') as f:
+            lines = f.readlines()
+        kept = [
+            line for line in lines
+            if not line.strip()
+            or self._translate_host_to_container_path(line.strip()) not in container_paths
+        ]
+        removed = len(lines) - len(kept)
+        if removed:
+            tmp = self.exclude_file.with_name(self.exclude_file.name + ".tmp")
+            with open(tmp, 'w', encoding='utf-8') as f:
+                f.writelines(kept)
+            os.replace(tmp, self.exclude_file)
+        return removed
+
+    def _remove_timestamp_entries(self, paths: Set[str]) -> int:
+        """Drop the given keys from timestamps.json in one atomic rewrite."""
+        if not paths or not self.timestamps_file.exists():
+            return 0
+        with open(self.timestamps_file, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        removed = 0
+        for path in paths:
+            if path in data:
+                del data[path]
+                removed += 1
+        if removed:
+            tmp = self.timestamps_file.with_name(self.timestamps_file.name + ".tmp")
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(data, f, indent=2)
+            os.replace(tmp, self.timestamps_file)
+        return removed
+
+    @staticmethod
+    def _is_gone(path: str) -> bool:
+        """True only if the path verifiably doesn't exist.
+
+        os.path.exists() also says False on I/O or permission errors.
+        """
+        try:
+            os.stat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return True
+        except (OSError, ValueError):
+            return False
+        return False
+
+    def _entries_in_live_cache_dirs(self, entries: Set[str], cache_files: Set[str]) -> Set[str]:
+        """Return the entries whose own cache folder is in use and has files.
+
+        An entry belongs to the most specific mapping containing it. Left out
+        are entries of disabled or non-cacheable mappings, of folders without
+        any scanned file (possibly an unmounted pool), and of no mapping.
+        """
+        active, _ = self._get_paths()
+        mapped = [
+            (m.get('cache_path') or '').rstrip('/\\')
+            for m in self._load_settings().get('path_mappings', [])
+        ]
+        folders = sorted({d for d in [*active, *mapped] if d}, key=len, reverse=True)
+
+        def folder_of(path: str) -> Optional[str]:
+            return next((d for d in folders if path.startswith(d + os.sep)), None)
+
+        live = {folder_of(f) for f in cache_files} & set(active)
+        return {p for p in entries if folder_of(p) in live}
+
+    def auto_heal_stale_entries(self, now: Optional[float] = None) -> Dict[str, int]:
+        """Remove exclude/timestamp entries whose file has been gone for a while.
+
+        Opt-in through the ``auto_heal_tracking`` setting. Called from the
+        5-minute background refresh. Without it, stale entries
+        (media deleted or replaced outside PlexCache) only disappear at the
+        start of the next PlexCache run, so the dashboard shows tracking
+        warnings for up to a day that nobody needs to act on. Dropping an
+        entry for a file that does not exist is harmless: the mover cannot
+        move a file that is not there.
+
+        Safety rails, any of which makes this a no-op for the cycle:
+        - the ``auto_heal_tracking`` setting is off;
+        - a PlexCache run or maintenance action is in progress (files in flux);
+        - a configured cache directory is missing, or the cache scan is empty
+          (unmounted pool would make *everything* look stale);
+        - more than AUTO_HEAL_MAX_STALE_RATIO of a file's entries are stale.
+        An entry only counts as stale if its path verifiably doesn't exist;
+        missing from the cache scan is not enough. Entries of a disabled mapping
+        or an empty cache folder are left alone (_entries_in_live_cache_dirs).
+        Pinned and released paths are never touched, nor are entries upgrade
+        detection may still need (CacheService.get_possible_upgrades): it reads
+        the old exclude and timestamp entries to carry them to the new file.
+        Anything else is removed after AUTO_HEAL_GRACE_SECONDS of being stale.
+
+        Returns ``{"exclude": n, "timestamps": m}`` — entries removed.
+        """
+        removed = {"exclude": 0, "timestamps": 0}
+        now = time.monotonic() if now is None else now
+
+        with self._auto_heal_lock:
+            if not self._load_settings().get('auto_heal_tracking', False):
+                self._auto_heal_first_seen = {"exclude": {}, "timestamps": {}}
+                return removed
+
+            try:
+                from web.services import get_operation_runner, get_maintenance_runner
+                if get_operation_runner().is_running or get_maintenance_runner().is_running:
+                    # Files are being moved right now; whatever looks stale
+                    # may be mid-flight. Start the grace period over.
+                    self._auto_heal_first_seen = {"exclude": {}, "timestamps": {}}
+                    return removed
+            except Exception as e:
+                logging.debug(f"Auto-heal: could not check runner state, skipping: {e}")
+                return removed
+
+            cache_dirs, _ = self._get_paths()
+            if not cache_dirs or not all(os.path.isdir(d) for d in cache_dirs):
+                logging.debug("Auto-heal: cache directory missing, skipping")
+                return removed
+            cache_files = self.get_cache_files()
+            if not cache_files:
+                logging.debug("Auto-heal: cache scan returned no files, skipping")
+                return removed
+
+            protected = self._get_pinned_cache_paths() | self.get_released_files()
+            tracked = {
+                kind: self._entries_in_live_cache_dirs(entries, cache_files)
+                for kind, entries in (("exclude", self.get_exclude_files()),
+                                      ("timestamps", self.get_timestamp_files()))
+            }
+            all_stale = {
+                p for p in set().union(*tracked.values()) - cache_files - protected
+                if self._is_gone(p)
+            }
+
+            try:
+                from web.services.cache_service import get_cache_service
+                possible_upgrades = get_cache_service().get_possible_upgrades(all_stale)
+            except Exception as e:
+                logging.warning(f"Auto-heal: could not check for pending upgrades, skipping: {e}")
+                return removed
+
+            due: Dict[str, Set[str]] = {}
+            for kind, entries in tracked.items():
+                stale = entries & all_stale
+                if (len(stale) > self.AUTO_HEAL_GUARD_MIN
+                        and len(stale) > len(entries) * self.AUTO_HEAL_MAX_STALE_RATIO):
+                    logging.warning(
+                        "Auto-heal: %d of %d %s entries are stale at once — "
+                        "looks like a mount problem, not deletions. Leaving them "
+                        "for the next run or a manual cleanup.",
+                        len(stale), len(entries), kind,
+                    )
+                    self._auto_heal_first_seen[kind] = {}
+                    continue
+                previous = self._auto_heal_first_seen[kind]
+                first_seen = {p: previous.get(p, now) for p in stale - possible_upgrades}
+                self._auto_heal_first_seen[kind] = first_seen
+                due[kind] = {
+                    p for p, t in first_seen.items()
+                    if now - t >= self.AUTO_HEAL_GRACE_SECONDS
+                }
+
+            started_at = datetime.now()
+            errors: List[str] = []
+            removed_paths: List[str] = []
+            for kind, paths in due.items():
+                if not paths:
+                    continue
+                try:
+                    if kind == "exclude":
+                        removed[kind] = self._remove_exclude_entries(paths)
+                    else:
+                        removed[kind] = self._remove_timestamp_entries(paths)
+                    removed_paths.extend(sorted(paths))
+                    for p in paths:
+                        self._auto_heal_first_seen[kind].pop(p, None)
+                except (IOError, OSError, json.JSONDecodeError) as e:
+                    errors.append(f"{kind}: {e}")
+                    logging.warning(f"Auto-heal: could not update {kind} entries: {e}")
+
+        if removed["exclude"] or removed["timestamps"] or errors:
+            logging.info(
+                "[AUTO-HEAL] Removed %d stale exclude and %d stale timestamp entries "
+                "(files no longer on cache)",
+                removed["exclude"], removed["timestamps"],
+            )
+            self._record_auto_heal(started_at, removed, removed_paths, errors)
+        return removed
+
+    def _record_auto_heal(self, started_at: datetime, removed: Dict[str, int],
+                          removed_paths: List[str], errors: List[str]) -> None:
+        """Log an auto-heal pass in the maintenance history so it is visible."""
+        try:
+            import uuid
+            from core.system_utils import format_duration
+            from web.services import get_maintenance_history
+            from web.services.maintenance_runner import (
+                ACTION_HISTORY_LABELS, MaintenanceHistoryEntry,
+            )
+            completed_at = datetime.now()
+            duration = (completed_at - started_at).total_seconds()
+            total = removed["exclude"] + removed["timestamps"]
+            get_maintenance_history().record(MaintenanceHistoryEntry(
+                id=str(uuid.uuid4()),
+                action_name="auto-heal-tracking",
+                action_display=ACTION_HISTORY_LABELS.get("auto-heal-tracking", "Auto-Clean Tracking"),
+                timestamp=started_at.isoformat(),
+                completed_at=completed_at.isoformat(),
+                duration_seconds=round(duration, 1),
+                duration_display=format_duration(duration),
+                file_count=total,
+                affected_count=total,
+                success=not errors,
+                was_stopped=False,
+                errors=errors[:20],
+                error_count=len(errors),
+                affected_files=[os.path.basename(p) for p in removed_paths[:25]],
+                source="auto",
+                message=(
+                    f"Removed {removed['exclude']} stale exclude and "
+                    f"{removed['timestamps']} stale timestamp entries"
+                ),
+            ))
+        except Exception as e:
+            logging.debug(f"Auto-heal: could not record history entry: {e}")
 
     def fix_file_timestamps(self, paths: List[str], dry_run: bool = True) -> ActionResult:
         """Fix invalid file timestamps by setting mtime to current time"""

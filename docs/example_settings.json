@@ -95,6 +95,7 @@
     "cleanup_empty_folders": true,
     "use_symlinks": false,
     "auto_transfer_upgrades": true,
+    "auto_heal_tracking": false,
     "backup_upgraded_files": true,
     "excluded_folders": [],
 

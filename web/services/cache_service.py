@@ -7,7 +7,7 @@ import re
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, List, Optional, Set, Tuple, Any
 from dataclasses import dataclass, field
 
 from web.config import DATA_DIR, CONFIG_DIR, SETTINGS_FILE
@@ -2005,6 +2005,36 @@ class CacheService:
         if host_path not in existing:
             with open(self.exclude_file, 'a', encoding='utf-8') as f:
                 f.write(host_path + '\n')
+
+    def get_possible_upgrades(self, stale_cache_paths: Set[str]) -> Set[str]:
+        """Return the stale cache paths upgrade detection may still transfer.
+
+        Both the audit (check_for_upgrades) and a run match an upgrade through
+        the rating_key in the old file's OnDeck tracker entry. As long as that
+        entry exists, the old exclude and timestamp entries are still needed.
+        A run drops it once the item is no longer OnDeck under the old path.
+
+        Raises:
+            OSError, ValueError: The tracker exists but can't be read, so the
+                answer is unknown.
+        """
+        if not stale_cache_paths or not self.ondeck_file.exists():
+            return set()
+        with open(self.ondeck_file, 'r', encoding='utf-8') as f:
+            ondeck_data = json.load(f)
+
+        def canonical(path: str) -> str:
+            # /mnt/user and /mnt/user0 name the same file, as in the run's check
+            if path.startswith('/mnt/user/'):
+                return '/mnt/user0/' + path[len('/mnt/user/'):]
+            return path
+
+        with_key = {canonical(p) for p, e in ondeck_data.items() if e.get('rating_key')}
+        path_mappings = self._load_settings().get('path_mappings', [])
+        return {
+            p for p in stale_cache_paths
+            if canonical(self._cache_to_real(p, path_mappings) or '') in with_key
+        }
 
     def check_for_upgrades(self, stale_exclude_entries: List[str]) -> Dict[str, Any]:
         """Check if stale exclude entries are actually media upgrades (Sonarr/Radarr swaps).
